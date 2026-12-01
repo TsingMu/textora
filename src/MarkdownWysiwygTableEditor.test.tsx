@@ -144,6 +144,28 @@ describe("read-only WYSIWYG table", () => {
   });
 });
 
+const tableMenu = () => document.querySelector('[role="menu"]');
+async function openMenu(target: Element | null = document.activeElement) {
+  await act(async () => target?.dispatchEvent(new MouseEvent("contextmenu", {
+    bubbles: true, cancelable: true, button: 2,
+  })));
+  return tableMenu();
+}
+async function openMenuIfClosed() {
+  if (!tableMenu()) await openMenu();
+}
+function findButton(host: HTMLElement, text: string) {
+  return [...(tableMenu()?.querySelectorAll<HTMLButtonElement>("button") ?? []),
+    ...host.querySelectorAll<HTMLButtonElement>("button")]
+    .find((item) => item.textContent?.replace(/^✓/, "") === text);
+}
+async function pressButton(host: HTMLElement, text: string) {
+  if (!findButton(host, text)) await openMenu();
+  const control = findButton(host, text);
+  if (!control) throw new Error(`missing button ${text}`);
+  await act(async () => control.click());
+}
+
 describe("table row editing", () => {
   let host: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
@@ -191,15 +213,11 @@ describe("table row editing", () => {
     );
   }
   function button(text: string) {
-    const result = Array.from(
-      host.querySelectorAll<HTMLButtonElement>("button"),
-    ).find((item) => item.textContent === text);
-    if (!result) throw new Error(`missing button ${text}`);
-    return result;
+    const control = findButton(host, text);
+    if (!control) throw new Error(`missing button ${text}`);
+    return control;
   }
-  async function press(text: string) {
-    await act(async () => button(text).click());
-  }
+  const press = (text: string) => pressButton(host, text);
   function field(row: number, column: number) {
     return host.querySelector<HTMLTextAreaElement>(
       `[data-table-row="${row}"][data-table-column="${column}"] textarea`,
@@ -214,9 +232,9 @@ describe("table row editing", () => {
     const headerOnly = "\r\n| H | B |\r\n| :---: | ---: |\r\n\r\ntail\r\n";
     await render(headerOnly);
     await select(-1, 1);
-    expect(
-      host.querySelectorAll(".wysiwyg-table-row-actions button"),
-    ).toHaveLength(1);
+    expect(tableMenu()).toBeNull();
+    await openMenu();
+    expect(tableMenu()?.querySelectorAll('[aria-label="Row"] button')).toHaveLength(1);
     await press("Insert data row after header");
     expect(source).toBe(
       headerOnly.replace("| :---: | ---: |", "| :---: | ---: |\r\n|  |  |"),
@@ -232,6 +250,7 @@ describe("table row editing", () => {
   it("inserts before/after the focused row and prevents overlapping old clicks", async () => {
     await render();
     await select(1, 1);
+    await openMenu();
     expect(button("Insert row before").getAttribute("aria-label")).toBe(
       "Insert row before data row 2",
     );
@@ -246,6 +265,7 @@ describe("table row editing", () => {
     await press("Delete data row 2");
     expect(source).toBe(initial);
     expect(document.activeElement).toBe(field(1, 1));
+    await openMenu();
     const add = button("Insert row after");
     const count = changed.mock.calls.length;
     await act(async () => {
@@ -267,11 +287,7 @@ describe("table row editing", () => {
     expect(changed).not.toHaveBeenCalled();
     expect(confirmation()?.textContent).toContain("second");
     expect(document.activeElement).toBe(button("Cancel row deletion"));
-    host
-      .querySelectorAll<HTMLButtonElement>(
-        '[aria-label="Table row actions"] button',
-      )
-      .forEach((control) => expect(control.disabled).toBe(true));
+    expect(await openMenu(field(0, 0))).toBeNull();
     await press("Cancel row deletion");
     expect(source).toBe(initial);
     expect(changed).not.toHaveBeenCalled();
@@ -322,11 +338,7 @@ describe("table row editing", () => {
       expect(changed).toHaveBeenCalledTimes(count);
       if (change === "external") await act(async () => updateExternal(initial));
       if (change === "locked") {
-        host
-          .querySelectorAll<HTMLButtonElement>(
-            '[aria-label="Table row actions"] button',
-          )
-          .forEach((control) => expect(control.disabled).toBe(true));
+        expect(await openMenu(field(0, 0))).toBeNull();
         await render(initial, false);
       }
       await act(async () => oldConfirm.click());
@@ -344,14 +356,15 @@ describe("table row editing", () => {
         new CompositionEvent("compositionstart", { bubbles: true }),
       ),
     );
-    expect(button("Delete data row 1").disabled).toBe(true);
-    await press("Delete data row 1");
+    expect(await openMenu()).toBeNull();
+    expect(changed).not.toHaveBeenCalled();
     expect(source).toBe(original);
     await act(async () =>
       input.dispatchEvent(
         new CompositionEvent("compositionend", { bubbles: true }),
       ),
     );
+    await openMenuIfClosed();
     expect(button("Delete data row 1").disabled).toBe(false);
     await press("Delete data row 1");
     expect(source).toBe("| H |\n| --- |");
@@ -370,10 +383,7 @@ describe("table row editing", () => {
     await act(async () => updateExternal(initial.replace("tail", "external")));
     // No focus event fires when the external update left the same control focused.
     expect(document.activeElement).toBe(body);
-    await act(async () =>
-      body.dispatchEvent(new Event("pointerdown", { bubbles: true })),
-    );
-    expect(button("Delete data row 1")).not.toBeNull();
+    expect(await openMenu(body)).not.toBeNull();
     await act(async () =>
       body.dispatchEvent(
         new CompositionEvent("compositionstart", { bubbles: true }),
@@ -384,17 +394,89 @@ describe("table row editing", () => {
         new CompositionEvent("compositionend", { bubbles: true }),
       ),
     );
-    expect(button("Delete data row 1").disabled).toBe(true);
+    expect(await openMenu(body)).toBeNull();
     await act(async () =>
       body.dispatchEvent(
         new CompositionEvent("compositionend", { bubbles: true }),
       ),
     );
+    await openMenu(body);
     expect(button("Delete data row 1").disabled).toBe(false);
     await act(async () => updateExternal(initial.replace("tail", "external again")));
-    await act(async () => body.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true })));
+    expect(await openMenu(body)).not.toBeNull();
     expect(button("Delete data row 1")).not.toBeNull();
     expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("takes the target from the clicked cell, closes the previous table menu and ignores its command", async () => {
+    const second = "| X | Y |\n| --- | --- |\n| **other** |  |";
+    const documentSource = `${initial}\n${second}`;
+    await render(documentSource);
+    const [firstTable, secondTable] = host.querySelectorAll("table");
+    const other = secondTable.querySelector("tbody textarea")!;
+    await select(-1, 1);
+    expect(tableMenu()).toBeNull();
+    expect(findButton(host, "Insert data row after header")).toBeUndefined();
+    await openMenu(field(-1, 1));
+    const stale = button("Insert data row after header");
+    await openMenu(other);
+    expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
+    expect(tableMenu()?.getAttribute("aria-label")).toBe("Data row 1, column 1");
+    await act(async () => stale.click());
+    expect(changed).not.toHaveBeenCalled();
+    await press("Delete data row 1");
+    expect(confirmation()?.textContent).toContain("other");
+    expect(await openMenu(firstTable.querySelector("th"))).toBeNull();
+    await press("Confirm delete row 1");
+    expect(source).toBe(documentSource.replace("\n| **other** |  |", ""));
+  });
+
+  it("uses the focused fragment for keyboard access and restores its selection on Escape", async () => {
+    await render();
+    const input = field(0, 0);
+    const key = async (target: Element, key: string, modifiers: KeyboardEventInit = {}) => {
+      await act(async () => target.dispatchEvent(new KeyboardEvent("keydown", {
+        key, bubbles: true, cancelable: true, ...modifiers,
+      })));
+    };
+    await select(0);
+    input.setSelectionRange(1, 3);
+    const shortcut = { ctrlKey: true, shiftKey: true };
+    await key(input, "M", shortcut);
+    expect(document.activeElement).toBe(button("Insert row before"));
+    await key(document.activeElement!, "ArrowDown");
+    expect(document.activeElement).toBe(button("Insert row after"));
+    await key(document.activeElement!, "Escape");
+    expect(tableMenu()).toBeNull();
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3]);
+    expect(changed).not.toHaveBeenCalled();
+
+    await key(input, "M", shortcut);
+    await key(document.activeElement!, "ArrowDown");
+    await key(document.activeElement!, "Enter");
+    expect(source).toBe(initial.replace("| first | 一 |", "| first | 一 |\n|  |  |"));
+    expect(tableMenu()).toBeNull();
+    expect(document.activeElement).toBe(field(1, 0));
+  });
+
+  it("blocks the other table during composition and allows point-outside dismissal without edits", async () => {
+    const other = "| X |\n| --- |\n|  |";
+    await render(`${initial}\n${other}\n\n| bad | shape |\n| --- | --- |\n| mismatch |`);
+    await select(0);
+    const input = field(0, 0);
+    const [first, second] = host.querySelectorAll("table");
+    const empty = second.querySelector("tbody td")!;
+    await act(async () => input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+    expect(await openMenu(empty)).toBeNull();
+    expect(document.activeElement).toBe(input);
+    await act(async () => input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+    expect(await openMenu(empty)).not.toBeNull();
+    const outside = host.querySelector(".markdown-wysiwyg-source-island")!;
+    await act(async () => outside.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true })));
+    expect(await openMenu(outside)).toBeNull();
+    expect(changed).not.toHaveBeenCalled();
+    expect(first.querySelectorAll("tr")).toHaveLength(4);
   });
 
   it("keeps original content and releases controls when a row change cannot preserve parsing", async () => {
@@ -407,6 +489,7 @@ describe("table row editing", () => {
     expect(host.querySelector('[role="status"]')?.textContent).toContain(
       "source mode",
     );
+    await openMenuIfClosed();
     expect(button("Insert row before").disabled).toBe(false);
   });
 });
@@ -450,15 +533,11 @@ describe("table column editing", () => {
     await act(async () => root.render(<Document value={value} />));
   }
   function button(text: string) {
-    const result = Array.from(
-      host.querySelectorAll<HTMLButtonElement>("button"),
-    ).find((item) => item.textContent === text);
-    if (!result) throw new Error(`missing button ${text}`);
-    return result;
+    const control = findButton(host, text);
+    if (!control) throw new Error(`missing button ${text}`);
+    return control;
   }
-  async function press(text: string) {
-    await act(async () => button(text).click());
-  }
+  const press = (text: string) => pressButton(host, text);
   function field(row: number, column: number) {
     return host.querySelector<HTMLTextAreaElement>(
       `[data-table-row="${row}"][data-table-column="${column}"] textarea`,
@@ -517,6 +596,7 @@ describe("table column editing", () => {
     const narrow = "| H |\n| --- |\n| x |";
     await render(narrow);
     await select(0, 0);
+    await openMenuIfClosed();
     expect(button("Delete column 1").disabled).toBe(true);
     const wide = "| H |  |\n| --- | --- |\n| x |  |";
     await press("Insert column after");
@@ -531,6 +611,7 @@ describe("table column editing", () => {
     await press("Delete column 2");
     expect(source).toBe(narrow);
     expect(document.activeElement).toBe(field(0, 0));
+    await openMenuIfClosed();
     expect(button("Delete column 1").disabled).toBe(true);
     expect(changed).toHaveBeenCalledTimes(4);
   });
@@ -539,8 +620,7 @@ describe("table column editing", () => {
     await render();
     await select(0, 0);
     await press("Delete column 1");
-    expect(button("Insert row after").disabled).toBe(true);
-    expect(button("Insert column before").disabled).toBe(true);
+    expect(await openMenu(field(0, 0))).toBeNull();
     const stale = button("Confirm delete column 1");
     await act(async () => updateExternal(initial.replace("tail", "external")));
     expect(host.querySelector(".wysiwyg-table-column-confirm")).toBeNull();
@@ -559,14 +639,15 @@ describe("table column editing", () => {
         new CompositionEvent("compositionstart", { bubbles: true }),
       ),
     );
-    expect(button("Insert column before").disabled).toBe(true);
-    await press("Insert column before");
+    expect(await openMenu()).toBeNull();
+    expect(changed).not.toHaveBeenCalled();
     expect(source).toBe(initial);
     await act(async () =>
       input.dispatchEvent(
         new CompositionEvent("compositionend", { bubbles: true }),
       ),
     );
+    await openMenuIfClosed();
     expect(button("Insert column before").disabled).toBe(false);
     await press("Insert column before");
     expect(source).toBe(
@@ -591,10 +672,13 @@ describe("table column editing", () => {
         .querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="0"] textarea')
         ?.focus(),
     );
-    await act(async () => button("Insert column before").click());
+    const target = host.querySelector("tbody td");
+    await openMenu(target);
+    await press("Insert column before");
     expect(host.querySelector('[role="status"]')?.textContent).toContain(
       "column operation",
     );
+    await openMenu(target);
     expect(button("Insert column before").disabled).toBe(false);
   });
 });
@@ -635,15 +719,11 @@ describe("table column alignment", () => {
     await act(async () => root.render(<Document value={value} />));
   }
   function button(text: string) {
-    const result = Array.from(
-      host.querySelectorAll<HTMLButtonElement>("button"),
-    ).find((item) => item.textContent === text);
-    if (!result) throw new Error(`missing button ${text}`);
-    return result;
+    const control = findButton(host, text);
+    if (!control) throw new Error(`missing button ${text}`);
+    return control;
   }
-  async function press(text: string) {
-    await act(async () => button(text).click());
-  }
+  const press = (text: string) => pressButton(host, text);
   function field(row: number, column: number) {
     return host.querySelector<HTMLTextAreaElement>(
       `[data-table-row="${row}"][data-table-column="${column}"] textarea`,
@@ -657,6 +737,7 @@ describe("table column alignment", () => {
     await render();
     await select(0, 0);
     const input = field(0, 0);
+    await openMenuIfClosed();
     expect(button("Align left").disabled).toBe(true);
     expect(button("Align center").getAttribute("aria-label")).toBe(
       "Set column 1 alignment to center",
@@ -668,6 +749,7 @@ describe("table column alignment", () => {
     expect(document.activeElement).toBe(input);
     await press("Align right");
     expect(source).toBe(initial.replace(":--- |", "---: |"));
+    await openMenuIfClosed();
     expect(button("Align right").disabled).toBe(true);
     await press("Align default");
     expect(source).toBe(initial.replace(":--- |", "--- |"));
@@ -693,6 +775,7 @@ describe("table column alignment", () => {
         .replace("| :--- | ---: |", "| :--- | :---: | --- |")
         .replace("a | b |", "a | b |  |\n|  |  |  |"),
     );
+    await openMenuIfClosed();
     expect(button("Align default").disabled).toBe(true);
     await press("Delete column 3");
     expect(source).toBe(
@@ -700,6 +783,7 @@ describe("table column alignment", () => {
     );
     expect(host.querySelectorAll<HTMLElement>("tbody td")[0].style.textAlign).toBe("left");
     expect(host.querySelectorAll<HTMLElement>("tbody td")[1].style.textAlign).toBe("center");
+    await openMenuIfClosed();
     expect(button("Align center").disabled).toBe(true);
   });
 
@@ -707,8 +791,9 @@ describe("table column alignment", () => {
     await render();
     await select(0, 0);
     await press("Delete data row 1");
-    expect(button("Align center").disabled).toBe(true);
+    expect(await openMenu(field(0, 0))).toBeNull();
     await press("Cancel row deletion");
+    await openMenuIfClosed();
     expect(button("Align center").disabled).toBe(false);
     expect(source).toBe(initial);
     expect(changed).not.toHaveBeenCalled();
@@ -722,8 +807,8 @@ describe("table column alignment", () => {
         new CompositionEvent("compositionstart", { bubbles: true }),
       ),
     );
-    expect(button("Align center").disabled).toBe(true);
-    await press("Align center");
+    expect(await openMenu()).toBeNull();
+    expect(changed).not.toHaveBeenCalled();
     expect(source).toBe(initial);
     await act(async () =>
       field(0, 0).dispatchEvent(
@@ -745,10 +830,13 @@ describe("table column alignment", () => {
         />,
       ),
     );
-    await act(async () => button("Align center").click());
+    const target = host.querySelector("tbody td");
+    await openMenu(target);
+    await press("Align center");
     expect(host.querySelector('[role="status"]')?.textContent).toContain(
       "alignment change",
     );
+    await openMenu(target);
     expect(button("Align center").disabled).toBe(false);
   });
 });

@@ -3068,6 +3068,23 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
   });
 
+  async function openTableMenu(target: Element | null = document.activeElement) {
+    await act(async () => target?.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true, cancelable: true, button: 2,
+    })));
+    return document.querySelector(".wysiwyg-table-menu");
+  }
+
+  async function pressTableAction(text: string) {
+    const matches = (item: HTMLButtonElement) => item.textContent?.replace(/^✓/, "") === text;
+    const confirmationButton = [...container.querySelectorAll<HTMLButtonElement>("button")].find(matches);
+    const menu = confirmationButton ? null :
+      document.querySelector(".wysiwyg-table-menu") ?? await openTableMenu();
+    const button = confirmationButton ?? [...(menu?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(matches);
+    if (!button) throw new Error(`missing table action ${text}`);
+    await act(async () => button.click());
+  }
+
   it("confirms row deletion locally, preserves clean state on cancel, then saves only the deleted row change", async () => {
     const original = "# Title\n\n| H | B |\n| :---: | ---: |\n| one | 一 |\n| two | 二 |\n\ntail\n";
     const descriptor = { id: "row-doc", path: "/tmp/rows.md", displayName: "rows.md", byteCount: original.length, encoding: { utf8: { bom: false } }, lineEnding: "lf", fingerprint: { sizeBytes: original.length, sha256: "row" }, readOnly: false };
@@ -3079,17 +3096,16 @@ describe("App Markdown preview", () => {
       if (cmd === "save_document") { saved = new TextDecoder().decode(args as Uint8Array); return { ...descriptor, fingerprint: { sizeBytes: saved.length, sha256: "saved" } }; }
       throw new Error(`unexpected invoke ${cmd}`);
     });
-    const press = async (text: string) => { await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((item) => item.textContent === text)?.click()); };
     await act(async () => root.render(<App />));
     await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     await act(async () => container.querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="1"] textarea')?.focus());
-    await press("Delete data row 1");
+    await pressTableAction("Delete data row 1");
     expect(container.querySelector(".wysiwyg-table-row-confirm")).not.toBeNull();
     expect(container.querySelector<HTMLButtonElement>(".save-button")?.disabled).toBe(true);
-    await press("Cancel row deletion");
+    await pressTableAction("Cancel row deletion");
     expect(container.querySelector<HTMLButtonElement>(".save-button")?.disabled).toBe(true);
-    await press("Delete data row 1"); await press("Confirm delete row 1");
+    await pressTableAction("Delete data row 1"); await pressTableAction("Confirm delete row 1");
     expect(container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(document.activeElement).toBe(container.querySelector('[data-table-row="0"][data-table-column="1"] textarea'));
     expect(container.querySelector<HTMLButtonElement>(".save-button")?.disabled).toBe(false);
@@ -3113,19 +3129,18 @@ describe("App Markdown preview", () => {
       if (cmd === "save_document") { saved = new TextDecoder().decode(args as Uint8Array); return { ...descriptor, fingerprint: { sizeBytes: saved.length, sha256: "saved" } }; }
       throw new Error(`unexpected invoke ${cmd}`);
     });
-    const press = async (text: string) => { await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((item) => item.textContent === text)?.click()); };
     await act(async () => root.render(<App />));
     await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     await act(async () => container.querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="1"] textarea')?.focus());
-    await press("Delete column 2");
+    await pressTableAction("Delete column 2");
     expect(container.querySelector(".wysiwyg-table-column-confirm")).not.toBeNull();
     expect(container.querySelector(".wysiwyg-table-column-confirm code")?.textContent).toContain("B / 一 / 二");
     expect(container.querySelector<HTMLButtonElement>(".save-button")?.disabled).toBe(true);
-    await press("Cancel column deletion");
+    await pressTableAction("Cancel column deletion");
     expect(container.querySelector(".wysiwyg-table-column-confirm")).toBeNull();
     expect(container.querySelector<HTMLButtonElement>(".save-button")?.disabled).toBe(true);
-    await press("Delete column 2"); await press("Confirm delete column 2");
+    await pressTableAction("Delete column 2"); await pressTableAction("Confirm delete column 2");
     expect(container.querySelectorAll("thead th")).toHaveLength(1);
     expect(container.querySelectorAll("tbody td")).toHaveLength(2);
     expect(document.activeElement).toBe(container.querySelector('[data-table-row="0"][data-table-column="0"] textarea'));
@@ -3149,13 +3164,13 @@ describe("App Markdown preview", () => {
       if (cmd === "save_document") { saved = new TextDecoder().decode(args as Uint8Array); return { ...descriptor, fingerprint: { sizeBytes: saved.length, sha256: "saved" } }; }
       throw new Error(`unexpected invoke ${cmd}`);
     });
-    const press = async (text: string) => { await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((item) => item.textContent === text)?.click()); };
     await act(async () => root.render(<App />));
     await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     await act(async () => container.querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="1"] textarea')?.focus());
-    expect(Array.from(container.querySelectorAll<HTMLButtonElement>('[aria-label="Column 2 alignment"] button')).find((item) => item.textContent === "Align default")?.disabled).toBe(true);
-    await press("Align right");
+    const menu = await openTableMenu();
+    expect(menu?.querySelector('[role="menuitemradio"][aria-label="Set column 2 alignment to default"]')?.getAttribute("aria-checked")).toBe("true");
+    await pressTableAction("Align right");
     expect(container.querySelector<HTMLButtonElement>(".save-button")?.disabled).toBe(false);
     expect(container.querySelectorAll<HTMLElement>("thead th")[1].style.textAlign).toBe("right");
     await act(async () => container.querySelector<HTMLButtonElement>(".save-button")?.click());
@@ -3195,7 +3210,6 @@ describe("App Markdown preview", () => {
       }
       throw new Error(`unexpected invoke ${cmd}`);
     });
-    const press = async (text: string) => { await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((item) => item.textContent === text)?.click()); };
     const focusCell = async (row: number, column: number) => {
       await act(async () => container.querySelector<HTMLTextAreaElement>(`[data-table-row="${row}"][data-table-column="${column}"] textarea`)?.focus());
     };
@@ -3214,11 +3228,11 @@ describe("App Markdown preview", () => {
     });
     expect(field.value).toBe("中|文");
     await focusCell(1, 2);
-    await press("Insert row after");
+    await pressTableAction("Insert row after");
     await focusCell(1, 2);
-    await press("Insert column after");
+    await pressTableAction("Insert column after");
     await focusCell(1, 3);
-    await press("Align center");
+    await pressTableAction("Align center");
     expect(container.querySelectorAll("table")[0]?.querySelectorAll("textarea")).toHaveLength(16);
     expect(container.querySelector<HTMLTextAreaElement>('[data-table-row="-1"][data-table-column="2"] textarea')?.value).toBe("备注");
     expect(cellField(1, 0).value).toBe("中|文");
@@ -3263,7 +3277,10 @@ describe("App Markdown preview", () => {
     expect(editable ? EditorView.findFromDOM(editable)?.state.doc.toString() : null).toBe(saved);
   });
 
-  it.each(["tab", "mode", "external", "lock", "readOnly"])("protects row actions and stale confirmation after %s", async (change) => {
+  it.each([
+    ["tab", false], ["mode", false], ["external", false], ["lock", false],
+    ["tab", true], ["mode", true], ["external", true], ["lock", true], ["readOnly", false],
+  ] as const)("protects row actions after %s (confirmation open: %s)", async (change, confirmOpen) => {
     let source = "| H |\n| --- |\n| original |";
     const descriptor = { id: "row-doc", path: "/tmp/rows.md", displayName: "rows.md", byteCount: source.length, encoding: { utf8: { bom: false } }, lineEnding: "lf", fingerprint: { sizeBytes: source.length, sha256: "row" }, readOnly: change === "readOnly" };
     invokeMock.mockImplementation(async (cmd: string) => {
@@ -3278,25 +3295,29 @@ describe("App Markdown preview", () => {
     await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     if (change === "readOnly") {
-      container.querySelectorAll<HTMLButtonElement>('[aria-label="Table row actions"] button').forEach((item) => { expect(item.disabled).toBe(true); item.click(); });
+      expect(await openTableMenu(container.querySelector("tbody td"))).toBeNull();
       expect(container.querySelector(".wysiwyg-table-row-confirm")).toBeNull();
       expect(container.querySelectorAll("tbody tr")).toHaveLength(1); return;
     }
     await act(async () => container.querySelector<HTMLTextAreaElement>('tbody textarea')?.focus());
-    const deleteButton = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((item) => item.textContent === "Delete data row 1")!;
-    await act(async () => deleteButton.click());
-    const oldConfirm = container.querySelector<HTMLButtonElement>(".wysiwyg-table-row-confirm button")!;
-    expect(oldConfirm).not.toBeNull();
+    const staleMenu = await openTableMenu();
+    const staleDelete = [...staleMenu!.querySelectorAll<HTMLButtonElement>("button")]
+      .find((item) => item.textContent === "Delete data row 1")!;
+    expect(staleDelete).toBeDefined();
+    if (confirmOpen) await act(async () => staleDelete.click());
+    const oldConfirm = container.querySelector<HTMLButtonElement>(".wysiwyg-table-row-confirm button");
+    expect(!!oldConfirm).toBe(confirmOpen);
     if (change === "tab") await act(async () => container.querySelector<HTMLButtonElement>(".new-tab-button")?.click());
     if (change === "mode") await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
     if (change === "external") { source = source.replace("original", "external"); await emitExternalChange({ documentId: "row-doc", kind: "content" }); }
     if (change === "lock") await act(async () => container.querySelector<HTMLButtonElement>(".save-as-button")?.click());
     expect(container.querySelector(".wysiwyg-table-row-confirm")).toBeNull();
-    await act(async () => oldConfirm.click());
+    await act(async () => oldConfirm?.click());
     if (change === "tab") await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>(".document-tab-select")).find((item) => item.textContent?.includes("rows.md"))?.click());
     if (change === "mode") await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     if (change === "lock") await act(async () => container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-cancel")?.click());
-    await act(async () => oldConfirm.click());
+    await act(async () => { oldConfirm?.click(); staleDelete.click(); });
+    expect(document.querySelector(".wysiwyg-table-menu")).toBeNull();
     expect(container.querySelector<HTMLTextAreaElement>('tbody textarea')?.value).toBe(change === "external" ? "external" : "original");
     expect(container.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(container.querySelector<HTMLButtonElement>(".save-button")?.disabled).toBe(true);

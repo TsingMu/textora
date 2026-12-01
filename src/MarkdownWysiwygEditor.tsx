@@ -19,7 +19,7 @@ import {
   changeMarkdownTableRow,
   replaceMarkdownTableCell,
 } from "./markdownTable";
-import { MarkdownWysiwygTableEditor } from "./MarkdownWysiwygTableEditor";
+import { MarkdownWysiwygTableEditor, type TableInteraction } from "./MarkdownWysiwygTableEditor";
 import { MarkdownWysiwygInlineEditor } from "./MarkdownWysiwygInlineEditor";
 
 type MarkdownWysiwygEditorProps = {
@@ -36,6 +36,9 @@ export function MarkdownWysiwygEditor({
   const { blocks, ranges } = parseMarkdownWysiwygDocument(content);
   const expectedContent = useRef(content);
   const documentRevision = useRef(0);
+  const tableInteraction = useRef<TableInteraction>({ dismissMenu: null, confirmation: null }).current;
+  const composing = useRef<{ input: HTMLTextAreaElement; source: string } | null>(null);
+  if (disabled || (composing.current && composing.current.source !== content)) composing.current = null;
   if (content !== expectedContent.current) {
     expectedContent.current = content;
     documentRevision.current += 1;
@@ -63,6 +66,15 @@ export function MarkdownWysiwygEditor({
     <div
       className="markdown-wysiwyg-editor"
       aria-label="Markdown WYSIWYG editor"
+      onCompositionStartCapture={(event) => {
+        if (event.target instanceof HTMLTextAreaElement && !event.target.disabled &&
+            event.target.closest(".markdown-wysiwyg-table")) {
+          composing.current = { input: event.target, source: content };
+        }
+      }}
+      onCompositionEndCapture={(event) => {
+        if (composing.current?.input === event.target) composing.current = null;
+      }}
     >
       {blocks.length === 0 ? (
         <AutoGrowTextarea
@@ -82,6 +94,8 @@ export function MarkdownWysiwygEditor({
               disabled={disabled}
               contextRevision={documentRevision.current}
               documentSource={content}
+              interaction={tableInteraction}
+              isEditorComposing={() => composing.current?.input.isConnected === true}
               onRowChange={(command) => {
                 if (disabled) return null;
                 const next = changeMarkdownTableRow(

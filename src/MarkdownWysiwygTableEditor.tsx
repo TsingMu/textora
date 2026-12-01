@@ -1,4 +1,9 @@
-import { useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import {
+  MarkdownWysiwygTableMenu,
+  type TableMenuAnchor,
+  type TableMenuItem,
+} from "./MarkdownWysiwygTableMenu";
 import { MarkdownWysiwygTableCellEditor } from "./MarkdownWysiwygTableCellEditor";
 import {
   decodeMarkdownTableCell,
@@ -8,11 +13,31 @@ import {
   type MarkdownTableRowCommand,
 } from "./markdownTable";
 
+type Cell = { row: number; column: number };
+type Confirmation = Cell & {
+  kind: "row" | "column";
+  epoch: number;
+  preview: string;
+};
+type OpenMenu = Cell & {
+  anchor: TableMenuAnchor;
+  epoch: number;
+  origin: HTMLTextAreaElement | null;
+  dismiss: () => void;
+};
+
+export type TableInteraction = {
+  dismissMenu: (() => void) | null;
+  confirmation: Confirmation | null;
+};
+
 type MarkdownWysiwygTableEditorProps = {
   table: MarkdownTable;
   disabled?: boolean;
   contextRevision?: number;
   documentSource?: string;
+  interaction?: TableInteraction;
+  isEditorComposing?: () => boolean;
   onRowChange?: (command: MarkdownTableRowCommand) => string | null;
   onColumnChange?: (command: MarkdownTableColumnCommand) => string | null;
   onAlignmentChange?: (
@@ -29,33 +54,40 @@ export function MarkdownWysiwygTableEditor({
   onCellChange,
   contextRevision = 0,
   documentSource = table.rawSource,
+  interaction,
+  isEditorComposing,
   onRowChange,
   onColumnChange,
   onAlignmentChange,
 }: MarkdownWysiwygTableEditorProps) {
   const host = useRef<HTMLDivElement>(null);
   const alive = useRef(true);
-  const [selected, setSelected] = useState({ row: -1, column: 0 });
+  const localInteraction = useRef<TableInteraction>({ dismissMenu: null, confirmation: null });
+  const shared = interaction ?? localInteraction.current;
+  const [menu, setMenu] = useState<OpenMenu | null>(null);
+  const menuRef = useRef<OpenMenu | null>(null);
   const [structureRevision, setStructureRevision] = useState(0);
   // Column commands rebuild the header row too; row commands must not remount
   // the header input hosts and their native text history.
   const [headerRevision, setHeaderRevision] = useState(0);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<"row" | "column" | "alignment" | null>(
     null,
   );
   const [composing, setComposing] = useState(false);
   const compositionActive = useRef(false);
   const compositionTarget = useRef<EventTarget | null>(null);
-  type Confirmation = {
-    kind: "row" | "column";
-    row: number;
-    column: number;
-    epoch: number;
-    preview: string;
-  };
   const [pending, setPending] = useState<Confirmation | null>(null);
   const pendingRef = useRef<Confirmation | null>(null);
+  const invalidateMenu = () => {
+    if (menuRef.current && shared.dismissMenu === menuRef.current.dismiss)
+      shared.dismissMenu = null;
+    menuRef.current = null;
+  };
+  const invalidateConfirmation = () => {
+    if (pendingRef.current && shared.confirmation === pendingRef.current)
+      shared.confirmation = null;
+    pendingRef.current = null;
+  };
   const context = useRef({
     source: documentSource,
     contextRevision,
@@ -77,7 +109,6 @@ export function MarkdownWysiwygTableEditor({
     context.current.disabled !== disabled ||
     context.current.from !== table.from
   ) {
-    const external = context.current.contextRevision !== contextRevision;
     context.current = {
       source: documentSource,
       contextRevision,
@@ -85,20 +116,22 @@ export function MarkdownWysiwygTableEditor({
       from: table.from,
       epoch: context.current.epoch + 1,
     };
-    pendingRef.current = null;
+    invalidateMenu();
+    invalidateConfirmation();
+    if (menu) setMenu(null);
     compositionActive.current = false;
     compositionTarget.current = null;
     if (composing) setComposing(false);
     if (pending) setPending(null);
     if (error) setError(null);
-    if (external) setSelected({ row: -1, column: 0 });
   }
   const epoch = context.current.epoch;
   useLayoutEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
-      pendingRef.current = null;
+      invalidateMenu();
+      invalidateConfirmation();
       focusRequest.current = null;
     };
   }, []);
@@ -118,7 +151,6 @@ export function MarkdownWysiwygTableEditor({
       request.source === documentSource
     ) {
       focusRequest.current = null;
-      setBusy(false);
       focus(request.row, request.column);
     } else if (
       disabled ||
@@ -126,7 +158,6 @@ export function MarkdownWysiwygTableEditor({
       request.previousSource !== documentSource
     ) {
       focusRequest.current = null;
-      setBusy(false);
     }
   });
   useLayoutEffect(() => {
@@ -137,6 +168,10 @@ export function MarkdownWysiwygTableEditor({
     !disabled &&
     epoch === context.current.epoch &&
     !focusRequest.current;
+  const isComposing = () => compositionActive.current || isEditorComposing?.() === true;
+  const canOpenMenu = () =>
+    valid() && !isComposing() && !shared.confirmation &&
+    !!(onRowChange || onColumnChange || onAlignmentChange);
   const submit = (
     kind: "row" | "column",
     command: MarkdownTableRowCommand,
@@ -145,8 +180,8 @@ export function MarkdownWysiwygTableEditor({
     const change = kind === "row" ? onRowChange : onColumnChange;
     if (
       !valid() ||
-      compositionActive.current ||
-      pendingRef.current ||
+      isComposing() ||
+      shared.confirmation ||
       !change
     )
       return;
@@ -171,40 +206,35 @@ export function MarkdownWysiwygTableEditor({
       row: target.row,
       column: target.column,
     };
-    setSelected(target);
     setStructureRevision((value) => value + 1);
     if (kind === "column") setHeaderRevision((value) => value + 1);
-    setBusy(true);
     setError(null);
   };
-  const insertRow = (index: number) => {
-    if (valid() && !pendingRef.current)
-      submit("row", { type: "insert", index }, { row: index, column: selected.column });
-  };
-  const requestDeleteRow = () => {
+  const requestDeleteRow = (cell: Cell) => {
     if (
       !valid() ||
-      compositionActive.current ||
-      pendingRef.current ||
-      selected.row < 0
+      isComposing() ||
+      shared.confirmation ||
+      cell.row < 0
     )
       return;
-    const row = table.rows[selected.row];
+    const row = table.rows[cell.row];
     if (!row) return;
     if (row.cells.every((cell) => cell.source === "")) {
-      submit("row", { type: "delete", index: selected.row }, {
-        row: Math.min(selected.row, table.rows.length - 2),
-        column: selected.column,
+      submit("row", { type: "delete", index: cell.row }, {
+        row: Math.min(cell.row, table.rows.length - 2),
+        column: cell.column,
       });
     } else {
       const confirmation: Confirmation = {
         kind: "row",
-        ...selected,
+        ...cell,
         epoch,
         preview:
           row.source.slice(0, 160) + (row.source.length > 160 ? "…" : ""),
       };
       pendingRef.current = confirmation;
+      shared.confirmation = confirmation;
       setPending(confirmation);
     }
   };
@@ -213,55 +243,57 @@ export function MarkdownWysiwygTableEditor({
   const applyAlignment = (column: number, alignment: MarkdownTableAlignment) => {
     if (
       !valid() ||
-      compositionActive.current ||
-      pendingRef.current ||
+      isComposing() ||
+      shared.confirmation ||
       !onAlignmentChange ||
       table.alignments[column] === alignment
     )
       return;
     if (onAlignmentChange(column, alignment) === null) setError("alignment");
   };
-  const requestDeleteColumn = () => {    if (
+  const requestDeleteColumn = (cell: Cell) => {
+    if (
       !valid() ||
-      compositionActive.current ||
-      pendingRef.current ||
+      isComposing() ||
+      shared.confirmation ||
       table.header.cells.length <= 1
     )
       return;
-    const column = selected.column;
+    const column = cell.column;
     const cells = [table.header, ...table.rows].map(
       (row) => row.cells[column],
     );
     if (cells.some((cell) => cell === undefined)) return;
     if (cells.every((cell) => cell.source === "")) {
       submit("column", { type: "delete", index: column }, {
-        row: selected.row,
+        row: cell.row,
         column: Math.min(column, table.header.cells.length - 2),
       });
     } else {
       const previewSource = cells.map((cell) => cell.source).join(" / ");
       const confirmation: Confirmation = {
         kind: "column",
-        ...selected,
+        ...cell,
         column,
         epoch,
         preview:
           previewSource.slice(0, 160) + (previewSource.length > 160 ? "…" : ""),
       };
       pendingRef.current = confirmation;
+      shared.confirmation = confirmation;
       setPending(confirmation);
     }
   };
   const confirmDelete = () => {
     if (
       !valid() ||
-      compositionActive.current ||
+      isComposing() ||
       !pending ||
       pendingRef.current !== pending ||
       pending.epoch !== epoch
     )
       return;
-    pendingRef.current = null;
+    invalidateConfirmation();
     setPending(null);
     if (pending.kind === "row") {
       submit("row", { type: "delete", index: pending.row }, {
@@ -277,7 +309,7 @@ export function MarkdownWysiwygTableEditor({
   };
   const cancelDelete = () => {
     if (!valid() || !pending || pendingRef.current !== pending) return;
-    pendingRef.current = null;
+    invalidateConfirmation();
     setPending(null);
     focus(pending.row, pending.column);
   };
@@ -286,18 +318,99 @@ export function MarkdownWysiwygTableEditor({
       source={decodeMarkdownTableCell(source)}
       disabled={disabled || !onCellChange}
       contextRevision={contextRevision + structureRevision}
+      hasTableMenu={!!(onRowChange || onColumnChange || onAlignmentChange)}
       label={`${row === -1 ? "Table header" : `Table row ${row + 1}`}, column ${column + 1}`}
       onChange={(inlineSource) =>
         onCellChange?.(row, column, inlineSource) ?? false
       }
     />
   );
-  const selectCell = (row: number, column: number) => {
-    setSelected((current) =>
-      current.row === row && current.column === column
-        ? current
-        : { row, column },
-    );
+  const closeMenu = (opened: OpenMenu, restoreFocus: boolean) => {
+    if (menuRef.current !== opened) return;
+    invalidateMenu();
+    setMenu(null);
+    if (!restoreFocus || !valid() || opened.epoch !== epoch || isComposing()) return;
+    if (opened.origin?.isConnected && !opened.origin.disabled)
+      opened.origin.focus({ preventScroll: true });
+    else focus(opened.row, opened.column);
+  };
+  const openMenu = (
+    cell: Cell,
+    element: HTMLTableCellElement,
+    origin: EventTarget | null,
+    anchor: TableMenuAnchor,
+  ) => {
+    if (!canOpenMenu()) return false;
+    const active = document.activeElement;
+    const input =
+      active instanceof HTMLTextAreaElement && element.contains(active) ? active :
+      origin instanceof HTMLTextAreaElement ? origin :
+      element.querySelector<HTMLTextAreaElement>("textarea:not(:disabled)");
+    const opened: OpenMenu = {
+      ...cell, epoch, anchor, origin: input,
+      dismiss: () => closeMenu(opened, false),
+    };
+    shared.dismissMenu?.();
+    menuRef.current = opened;
+    shared.dismissMenu = opened.dismiss;
+    setMenu(opened);
+    return true;
+  };
+  const menuEvents = (row: number, column: number) => ({
+    onContextMenu: (event: MouseEvent<HTMLTableCellElement>) => {
+      if (openMenu({ row, column }, event.currentTarget, event.target, {
+        x: event.clientX, top: event.clientY, bottom: event.clientY,
+      })) event.preventDefault();
+    },
+    onKeyDownCapture: (event: KeyboardEvent<HTMLTableCellElement>) => {
+      if (event.nativeEvent.isComposing || event.repeat ||
+          !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey ||
+          event.key.toLowerCase() !== "m" || event.target !== document.activeElement)
+        return;
+      const { left, top, bottom } = event.currentTarget.getBoundingClientRect();
+      if (openMenu({ row, column }, event.currentTarget, event.target, { x: left, top, bottom })) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+  });
+  const menuGroups = ({ row, column }: Cell) => {
+    const rowName = row < 0 ? "header" : `data row ${row + 1}`;
+    const colName = `column ${column + 1}`;
+    const insertRow = (index: number) =>
+      submit("row", { type: "insert", index }, { row: index, column });
+    const insertColumn = (index: number) =>
+      submit("column", { type: "insert", index }, { row, column: index });
+    const groups: { label: string; items: TableMenuItem[] }[] = [];
+    if (onRowChange) groups.push({
+      label: "Row",
+      items: row < 0
+        ? [{ label: "Insert data row after header", run: () => insertRow(0) }]
+        : [
+            { label: "Insert row before", detail: `Insert row before ${rowName}`, run: () => insertRow(row) },
+            { label: "Insert row after", detail: `Insert row after ${rowName}`, run: () => insertRow(row + 1) },
+            { label: `Delete ${rowName}`, run: () => requestDeleteRow({ row, column }) },
+          ],
+    });
+    if (onColumnChange) groups.push({
+      label: "Column",
+      items: [
+        { label: "Insert column before", detail: `Insert column before ${colName}`, run: () => insertColumn(column) },
+        { label: "Insert column after", detail: `Insert column after ${colName}`, run: () => insertColumn(column + 1) },
+        { label: `Delete ${colName}`, disabled: table.header.cells.length <= 1, run: () => requestDeleteColumn({ row, column }) },
+      ],
+    });
+    if (onAlignmentChange) groups.push({
+      label: `Column ${column + 1} alignment`,
+      items: (["default", "left", "center", "right"] as const).map((value) => ({
+        label: `Align ${value}`,
+        detail: `Set ${colName} alignment to ${value}`,
+        checked: table.alignments[column] === value,
+        disabled: table.alignments[column] === value,
+        run: () => applyAlignment(column, value),
+      })),
+    });
+    return groups;
   };
   const focusCell = (event: MouseEvent<HTMLTableCellElement>) => {
     if (!(event.target instanceof HTMLTextAreaElement))
@@ -323,6 +436,7 @@ export function MarkdownWysiwygTableEditor({
         compositionTarget.current = event.target;
         compositionActive.current = true;
         setComposing(true);
+        shared.dismissMenu?.();
       }}
       onCompositionEndCapture={(event) => {
         if (compositionTarget.current !== event.target) return;
@@ -331,129 +445,22 @@ export function MarkdownWysiwygTableEditor({
         setComposing(false);
       }}
     >
-      {onRowChange && (
-        <div
-          className="wysiwyg-table-row-actions"
-          role="group"
-          aria-label="Table row actions"
-        >
-          <span>
-            {selected.row < 0 ? "Header" : `Data row ${selected.row + 1}`}
-          </span>
-          {selected.row >= 0 && (
-            <button
-              type="button"
-              disabled={disabled || busy || !!pending || composing}
-              aria-label={`Insert row before data row ${selected.row + 1}`}
-              onClick={() => insertRow(selected.row)}
-            >
-              Insert row before
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={disabled || busy || !!pending || composing}
-            aria-label={
-              selected.row < 0
-                ? "Insert data row after header"
-                : `Insert row after data row ${selected.row + 1}`
-            }
-            onClick={() => insertRow(selected.row + 1)}
-          >
-            {selected.row < 0
-              ? "Insert data row after header"
-              : "Insert row after"}
-          </button>
-          {selected.row >= 0 && (
-            <button
-              type="button"
-              disabled={disabled || busy || !!pending || composing}
-              onClick={requestDeleteRow}
-            >
-              Delete data row {selected.row + 1}
-            </button>
-          )}
-        </div>
-      )}
-      {onColumnChange && (
-        <div
-          className="wysiwyg-table-column-actions"
-          role="group"
-          aria-label="Table column actions"
-        >
-          <span>Column {selected.column + 1}</span>
-          <button
-            type="button"
-            disabled={disabled || busy || !!pending || composing}
-            aria-label={`Insert column before column ${selected.column + 1}`}
-            onClick={() => {
-              if (valid() && !pendingRef.current)
-                submit("column", { type: "insert", index: selected.column }, {
-                  row: selected.row,
-                  column: selected.column,
-                });
-            }}
-          >
-            Insert column before
-          </button>
-          <button
-            type="button"
-            disabled={disabled || busy || !!pending || composing}
-            aria-label={`Insert column after column ${selected.column + 1}`}
-            onClick={() => {
-              if (valid() && !pendingRef.current)
-                submit(
-                  "column",
-                  { type: "insert", index: selected.column + 1 },
-                  { row: selected.row, column: selected.column + 1 },
-                );
-            }}
-          >
-            Insert column after
-          </button>
-          <button
-            type="button"
-            disabled={
-              disabled ||
-              busy ||
-              !!pending ||
-              composing ||
-              table.header.cells.length <= 1
-            }
-            aria-label={`Delete column ${selected.column + 1}`}
-            onClick={requestDeleteColumn}
-          >
-            Delete column {selected.column + 1}
-          </button>
-        </div>
-      )}
-      {onAlignmentChange && (
-        <div
-          className="wysiwyg-table-column-actions"
-          role="group"
-          aria-label={`Column ${selected.column + 1} alignment`}
-        >
-          {(["default", "left", "center", "right"] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              disabled={
-                disabled ||
-                busy ||
-                !!pending ||
-                composing ||
-                table.alignments[selected.column] === value
-              }
-              aria-label={`Set column ${selected.column + 1} alignment to ${value}`}
-              aria-current={table.alignments[selected.column] === value}
-              onClick={() => applyAlignment(selected.column, value)}
-            >
-              {value === "default"
-                ? "Align default"
-                : `Align ${value}`}
-            </button>
-          ))}
-        </div>
+      {menu && (
+        <MarkdownWysiwygTableMenu
+          label={`${menu.row < 0 ? "Header" : `Data row ${menu.row + 1}`}, column ${menu.column + 1}`}
+          anchor={menu.anchor}
+          groups={menuGroups(menu)}
+          onDismiss={(restoreFocus) => closeMenu(menu, restoreFocus)}
+          onChoose={(item) => {
+            if (menuRef.current !== menu || shared.dismissMenu !== menu.dismiss ||
+                menu.epoch !== epoch || !canOpenMenu() || item.disabled ||
+                !table.header.cells[menu.column] ||
+                (menu.row !== -1 && !table.rows[menu.row]?.cells[menu.column]))
+              return;
+            closeMenu(menu, true);
+            item.run();
+          }}
+        />
       )}
       {pending?.kind === "row" && (
         <div
@@ -465,7 +472,7 @@ export function MarkdownWysiwygTableEditor({
             Delete data row {pending.row + 1}? Its contents will be deleted.
           </p>
           <code>{pending.preview}</code>
-          <div className="wysiwyg-table-row-actions">
+          <div className="wysiwyg-table-confirm-actions">
             <button
               type="button"
               onClick={confirmDelete}
@@ -489,7 +496,7 @@ export function MarkdownWysiwygTableEditor({
             Delete column {pending.column + 1}? Its contents will be deleted.
           </p>
           <code>{pending.preview}</code>
-          <div className="wysiwyg-table-column-actions">
+          <div className="wysiwyg-table-confirm-actions">
             <button
               type="button"
               onClick={confirmDelete}
@@ -531,12 +538,7 @@ export function MarkdownWysiwygTableEditor({
                   key={column}
                   data-table-row={-1}
                   data-table-column={column}
-                  onFocusCapture={() => selectCell(-1, column)}
-                  onPointerDownCapture={() => selectCell(-1, column)}
-                  onKeyDownCapture={(event) => {
-                    if (event.target === document.activeElement)
-                      selectCell(-1, column);
-                  }}
+                  {...menuEvents(-1, column)}
                   scope="col"
                   style={alignment(column)}
                   onClick={focusCell}
@@ -556,14 +558,7 @@ export function MarkdownWysiwygTableEditor({
                     onClick={focusCell}
                     data-table-row={index}
                     data-table-column={column}
-                    onFocusCapture={() => selectCell(index, column)}
-                    onPointerDownCapture={() =>
-                      setSelected({ row: index, column })
-                    }
-                    onKeyDownCapture={(event) => {
-                      if (event.target === document.activeElement)
-                        selectCell(index, column);
-                    }}
+                    {...menuEvents(index, column)}
                   >
                     {cellContent(cell.source, index, column)}
                   </td>

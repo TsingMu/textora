@@ -21,12 +21,14 @@ export function MarkdownWysiwygTableCellEditor({
   source,
   disabled,
   label,
+  hasTableMenu = false,
   contextRevision,
   onChange,
 }: {
   source: string;
   disabled: boolean;
   label: string;
+  hasTableMenu?: boolean;
   contextRevision: number;
   onChange: (inlineSource: string) => boolean;
 }) {
@@ -65,6 +67,7 @@ export function MarkdownWysiwygTableCellEditor({
         <CellFragment
           key={index}
           node={node}
+          hasTableMenu={hasTableMenu}
           label={`${label}, fragment ${index + 1}`}
           disabled={disabled}
           revision={revision.current}
@@ -131,12 +134,14 @@ export function MarkdownWysiwygTableCellEditor({
 function CellFragment({
   node,
   label,
+  hasTableMenu,
   disabled,
   revision,
   onChange,
 }: {
   node: InlineNode;
   label: string;
+  hasTableMenu: boolean;
   disabled: boolean;
   revision: number;
   onChange: (visible: string) => boolean;
@@ -198,6 +203,7 @@ function CellFragment({
         value={draft}
         disabled={disabled}
         aria-label={label}
+        aria-keyshortcuts={hasTableMenu && !disabled ? "Control+Shift+M" : undefined}
         spellCheck={false}
         onChange={(event) => {
           if (composition.current !== null) {
