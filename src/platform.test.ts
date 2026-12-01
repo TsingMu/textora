@@ -25,11 +25,21 @@ import {
   restoreNextSessionDocument,
   retryExternalReload,
   saveAsAt,
+  syncEditorMenu,
   updateOpenFilesManifest,
 } from "./platform";
 
 beforeEach(() => {
   invokeMock.mockReset();
+});
+
+it("synchronizes Open availability and the current native menu revision", async () => {
+  invokeMock.mockResolvedValue(undefined);
+  await syncEditorMenu(4, false);
+  expect(invokeMock).toHaveBeenCalledWith("sync_editor_menu", {
+    revision: 4,
+    openAvailable: false,
+  });
 });
 
 describe("encodingDisplayName", () => {

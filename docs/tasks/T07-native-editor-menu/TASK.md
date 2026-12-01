@@ -1,0 +1,28 @@
+# TASK: T07 — 窗口命令迁入 macOS 原生菜单
+
+- **层级 / 状态**：父 TASK · `in_progress` · r1 · 2026-12-01。用户已确认迁移方案，包括 PDF 和 Word 导出。进度见[当前任务](../current.md)。
+- **已确认规格**：[SPEC r1](../../features/macos-native-editor-menu.md)，SHA-256 `baec3d24df81026202a91a15cd9c25d037f854699148dba408cfb4f8d7be81bc`。
+- **规模 / 风险**：Large / high。多个用户流程共用原生菜单桥接，涉及保存和切换活动标签。按独立入口验收，改变文件或编辑内容的子任务重点复核目标和旧事件拒绝。
+- **基线**：`9f0402a3a7791e28fda1dfbe4ebc8a664a94d4f1`，规划前工作区干净。已有 T03 导出、T06 原生菜单偏好和各文件处理能力；无其他进行中任务。
+
+## 共享契约
+
+- `src-tauri/src/lib.rs` 的 `build_app_menu` / `on_menu_event` 负责固定原生菜单项和事件桥接。`src/platform.ts` 定义受限同步载荷和固定命令 ID。前端只同步可用性、勾选状态和菜单上下文版本；事件携带固定命令和其版本。Rust 不读取或处理文档、路径与导出载荷，不新增宽泛能力。
+- `src/App.tsx` 继续持有活动标签、锁定、模式和编辑动作。每个菜单项复用该动作及其原有入口可用条件，执行前再比较活动标签和菜单上下文。即使 Rust 菜单尚未来得及变灰，启动未就绪、快捷键重复、旧事件及锁定状态都不能绕过 React 门禁。
+- 每个子项在原生入口通过验证后移除自己的旧按钮，并将相关测试迁到原生事件入口。最终验收清理剩余工具栏布局，组合验证全部迁移命令。CodeMirror `⌥⌘N` 保留一个有效的快捷键处理路径。
+
+## 拆分与依赖
+
+| 子项 | 单一交付目标 | 依赖与状态 |
+| --- | --- | --- |
+| [T07-01](T07-01-open/TASK.md) | `File > Open…` 与 `⌘O` 可打开单个本地文件，并建立最小共享桥接 | 现有打开流程 · complete · [RESULT](T07-01-open/RESULT.md) |
+| T07-02 | `File > Save` 提供普通保存和首次保存 | 01 · draft |
+| T07-03 | `File > Save As…` 提供另存为 | 02 · draft |
+| T07-04 | `View` 提供 Markdown 的 Preview 和 WYSIWYG 模式切换 | 01 · draft |
+| T07-05 | Mermaid 标签的 `View > Preview` 连接其独立预览 | 04 · draft |
+| T07-06 | `Edit > Fill Column Sequence` 从当前选择填充序列 | 01 · draft |
+| T07-07 | `Edit > Format Code Block` 格式化当前 fenced code block | 04 · draft |
+| T07-08 | `File > Export` 提供当前 Markdown 的 PDF 和 Word 导出入口 | 04 · draft |
+| T07-09 | 移除残余工具栏布局并做组合验收 | 01～08 已确认 · draft |
+
+01 已完成。后续依据已交付的桥接和对应功能规格逐项准入。父模块验收覆盖 SPEC AC-1～AC-5、前后端全量检查及 macOS release 实机。关闭保护、全屏、窗口拖动和既有原生 `View` 偏好纳入组合回归。

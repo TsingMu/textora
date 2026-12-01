@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{
     Emitter, Manager,
     menu::{
@@ -30,6 +30,9 @@ struct ExitGuard {
 const APP_QUIT_MENU_ID: &str = "textora-app-quit";
 const APP_EXIT_REQUESTED_EVENT: &str = "textora-app-exit-requested";
 const MAIN_WINDOW_LABEL: &str = "main";
+const FILE_MENU_ID: &str = "textora-file";
+const APP_OPEN_MENU_ID: &str = "textora-open";
+const EDITOR_MENU_COMMAND_EVENT: &str = "textora-editor-menu-command";
 const APP_WORD_WRAP_MENU_ID: &str = "textora-word-wrap";
 const WORD_WRAP_CHANGED_EVENT: &str = "textora-word-wrap-changed";
 const APP_COLUMN_RULER_MENU_ID: &str = "textora-column-ruler";
@@ -131,6 +134,43 @@ fn syntax_menu_items(app_handle: &tauri::AppHandle) -> Option<Vec<CheckMenuItem<
 #[serde(rename_all = "camelCase")]
 struct ViewToggleChanged {
     enabled: bool,
+}
+
+#[derive(Default)]
+struct EditorMenuRevision(AtomicU64);
+
+#[derive(Clone, Serialize)]
+struct EditorMenuCommand {
+    command: &'static str,
+    revision: u64,
+}
+
+fn open_menu_item(app: &tauri::AppHandle) -> Option<MenuItem<tauri::Wry>> {
+    let MenuItemKind::Submenu(file) = app.menu()?.get(FILE_MENU_ID)? else {
+        return None;
+    };
+    match file.get(APP_OPEN_MENU_ID)? {
+        MenuItemKind::MenuItem(item) => Some(item),
+        _ => None,
+    }
+}
+
+// 菜单状态与点击都在主线程处理；只应用当前 WebView 的较新投影。
+#[tauri::command]
+fn sync_editor_menu(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, EditorMenuRevision>,
+    revision: u64,
+    open_available: bool,
+) -> Result<(), String> {
+    if revision <= state.0.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let item = open_menu_item(&app).ok_or("Open menu item is unavailable")?;
+    item.set_enabled(open_available)
+        .map_err(|error| error.to_string())?;
+    state.0.store(revision, Ordering::Relaxed);
+    Ok(())
 }
 
 #[tauri::command]
@@ -274,6 +314,13 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
         true,
         Some("CmdOrCtrl+Q"),
     )?;
+    let open_item = MenuItem::with_id(
+        app_handle,
+        APP_OPEN_MENU_ID,
+        "Open…",
+        false,
+        Some("CmdOrCtrl+O"),
+    )?;
     // 门禁：默认勾选但禁用，前端完成事件监听注册与偏好同步后经受限命令启用。
     let word_wrap_item = CheckMenuItem::with_id(
         app_handle,
@@ -349,11 +396,16 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
                     &quit_item,
                 ],
             )?,
-            &Submenu::with_items(
+            &Submenu::with_id_and_items(
                 app_handle,
+                FILE_MENU_ID,
                 "File",
                 true,
-                &[&PredefinedMenuItem::close_window(app_handle, None)?],
+                &[
+                    &open_item,
+                    &PredefinedMenuItem::separator(app_handle)?,
+                    &PredefinedMenuItem::close_window(app_handle, None)?,
+                ],
             )?,
             &Submenu::with_items(
                 app_handle,
@@ -401,6 +453,7 @@ pub fn run() {
         .manage(DocumentStore::default())
         .manage(ipc::SystemOpenQueue::default())
         .manage(ExitGuard::default())
+        .manage(EditorMenuRevision::default())
         .setup(|app| {
             let watcher = external_watch::ExternalWatchService::new(app.handle().clone())?;
             app.manage(watcher);
@@ -415,6 +468,32 @@ pub fn run() {
             let id = event.id().as_ref();
             if id == APP_QUIT_MENU_ID {
                 emit_app_exit_requested(app_handle);
+            } else if id == APP_OPEN_MENU_ID {
+                let Some(item) = open_menu_item(app_handle) else {
+                    return;
+                };
+                let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) else {
+                    return;
+                };
+                if !item.is_enabled().unwrap_or(false) {
+                    return;
+                }
+                let revision = app_handle
+                    .state::<EditorMenuRevision>()
+                    .0
+                    .load(Ordering::Relaxed);
+                #[cfg(target_os = "macos")]
+                if matches!(window.is_visible(), Ok(false)) {
+                    show_main_window(app_handle);
+                }
+                let _ = window.emit_to(
+                    MAIN_WINDOW_LABEL,
+                    EDITOR_MENU_COMMAND_EVENT,
+                    EditorMenuCommand {
+                        command: "open",
+                        revision,
+                    },
+                );
             } else if matches!(id, APP_WORD_WRAP_MENU_ID | APP_COLUMN_RULER_MENU_ID) {
                 // macOS check item 点击时已先切换自身勾选；读取切换后的值单向通知前端。
                 let Some(item) = view_toggle_menu_item(app_handle, id) else {
@@ -498,11 +577,25 @@ pub fn run() {
             request_app_exit,
             initialize_word_wrap_menu,
             initialize_column_ruler_menu,
-            update_syntax_menu
+            update_syntax_menu,
+            sync_editor_menu
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| match event {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } if label == MAIN_WINDOW_LABEL => {
+                app_handle
+                    .state::<EditorMenuRevision>()
+                    .0
+                    .store(0, Ordering::Relaxed);
+                if let Some(item) = open_menu_item(app_handle) {
+                    let _ = item.set_enabled(false);
+                }
+            }
             tauri::RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }),

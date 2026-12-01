@@ -38,6 +38,17 @@ export type OpenDocumentSelection =
 
 export const SYSTEM_OPEN_REQUESTED_EVENT = "textora-system-open-requested";
 
+export const EDITOR_MENU_COMMAND_EVENT = "textora-editor-menu-command";
+
+export type EditorMenuCommand = {
+  command: "open";
+  revision: number;
+};
+
+export function syncEditorMenu(revision: number, openAvailable: boolean): Promise<void> {
+  return invoke<void>("sync_editor_menu", { revision, openAvailable });
+}
+
 export type SystemOpenSource = "drag-drop" | "finder";
 export type SystemOpenRejection =
   | "not-single-file"

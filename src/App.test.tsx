@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EDITOR_MENU_COMMAND_EVENT, type EditorMenuCommand } from "./platform";
 
 // jsdom does not implement Range geometry. CodeMirror schedules text measurement
 // with requestAnimationFrame, so the missing method can otherwise surface after an
@@ -50,6 +51,8 @@ const tauriEventMock = vi.hoisted(() => ({
   columnRulerHandler: undefined as ((payload: { enabled: boolean }) => void) | undefined,
   syntaxModeHandler: undefined as ((payload: { mode: string }) => void) | undefined,
   systemOpenHandler: undefined as (() => void) | undefined,
+  editorMenuHandler: undefined as ((payload: EditorMenuCommand) => void) | undefined,
+  editorMenu: { revision: 0, openAvailable: false },
   unlisten: vi.fn(),
 }));
 const mermaidPreviewMock = vi.hoisted(() => ({
@@ -90,6 +93,10 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (cmd === "take_system_open_request") {
       const result = sessionCommandsMock.systemOpenResults.shift() ?? null;
       return result instanceof Error ? Promise.reject(result) : Promise.resolve(result);
+    }
+    if (cmd === "sync_editor_menu") {
+      tauriEventMock.editorMenu = args[1] as typeof tauriEventMock.editorMenu;
+      return Promise.resolve();
     }
     return invokeMock(...args);
   },
@@ -143,6 +150,8 @@ vi.mock("@tauri-apps/api/event", () => ({
       tauriEventMock.columnRulerHandler = (payload) => handler({ payload });
     } else if (event === "textora-syntax-mode-changed") {
       tauriEventMock.syntaxModeHandler = (payload) => handler({ payload });
+    } else if (event === EDITOR_MENU_COMMAND_EVENT) {
+      tauriEventMock.editorMenuHandler = (payload) => handler({ payload });
     } else if (event === "textora-system-open-requested") {
       tauriEventMock.systemOpenHandler = () => handler({ payload: null });
     }
@@ -328,6 +337,11 @@ async function emitSystemOpenRequest() {
   });
 }
 
+function dispatchOpenMenu(revision = tauriEventMock.editorMenu.revision) {
+  expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
+  tauriEventMock.editorMenuHandler?.({ command: "open", revision });
+}
+
 function resetTauriWindowMock() {
   tauriWindowMock.focusHandler = undefined;
   tauriWindowMock.closeHandler = undefined;
@@ -343,6 +357,8 @@ function resetTauriWindowMock() {
   tauriEventMock.columnRulerHandler = undefined;
   tauriEventMock.syntaxModeHandler = undefined;
   tauriEventMock.systemOpenHandler = undefined;
+  tauriEventMock.editorMenuHandler = undefined;
+  tauriEventMock.editorMenu = { revision: 0, openAvailable: false };
   tauriEventMock.unlisten.mockReset();
 }
 
@@ -374,11 +390,11 @@ describe("App open flow", () => {
       root.render(<App />);
     });
 
-    const openButton = container.querySelector<HTMLButtonElement>(".open-button");
-    expect(openButton).not.toBeNull();
+    expect(container.querySelector(".open-button")).toBeNull();
+    expect(tauriEventMock.editorMenu.openAvailable).toBe(true);
 
     await act(async () => {
-      openButton?.click();
+      dispatchOpenMenu();
     });
 
     const callNames = invokeMock.mock.calls.map((c) => c[0]);
@@ -401,7 +417,7 @@ describe("App open flow", () => {
   it("reloads a clean open tab when Rust reports an external content change", async () => {
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     const baseInvoke = invokeMock.getMockImplementation()!;
@@ -440,7 +456,7 @@ describe("App open flow", () => {
   it("updates readonly metadata without reloading editor content", async () => {
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     const baseInvoke = invokeMock.getMockImplementation()!;
@@ -484,7 +500,7 @@ describe("App open flow", () => {
   it("syncs readonly metadata on a dirty tab while preserving local edits", async () => {
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     const editable = container.querySelector<HTMLElement>(".cm-content")!;
     await act(async () => {
@@ -533,7 +549,7 @@ describe("App open flow", () => {
   it("does not adopt an external change while the tab has local edits", async () => {
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     const editable = container.querySelector<HTMLElement>(".cm-content")!;
     await act(async () => {
@@ -578,7 +594,7 @@ describe("App open flow", () => {
   it("unlocks the dirty tab when the external candidate is already stale", async () => {
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     const editable = container.querySelector<HTMLElement>(".cm-content")!;
     await act(async () => {
@@ -609,7 +625,7 @@ describe("App open flow", () => {
   it("routes an external missing event into the missing-file keep flow", async () => {
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     const baseInvoke = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args?: unknown, options?: unknown) => {
@@ -678,10 +694,10 @@ describe("App open flow", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     expect(container.querySelector(".document-tab.is-active")?.textContent).toContain(
       "doc-2.txt",
@@ -719,7 +735,7 @@ describe("App open flow", () => {
   it("ignores a stale external missing event after the target exists again", async () => {
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     const baseInvoke = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args?: unknown, options?: unknown) => {
@@ -741,7 +757,7 @@ describe("App open flow", () => {
   it("shows a retryable external reload failure and adopts the retry result", async () => {
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     const baseInvoke = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args?: unknown, options?: unknown) => {
@@ -826,10 +842,10 @@ describe("App open flow", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     expect(container.querySelector(".document-tab.is-active")?.textContent).toContain(
       "doc-2.txt",
@@ -868,16 +884,44 @@ describe("App open flow", () => {
       root.render(<App />);
     });
 
-    const openButton = container.querySelector<HTMLButtonElement>(".open-button");
+    const editor = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
     await act(async () => {
-      openButton?.click();
+      editor.dispatch({ changes: { from: 0, insert: "unsaved changes" } });
     });
+    const cancelledRevision = tauriEventMock.editorMenu.revision;
+    await act(async () => {
+      dispatchOpenMenu();
+      dispatchOpenMenu(cancelledRevision);
+    });
+    await act(async () => dispatchOpenMenu(cancelledRevision));
 
     // No document/content IPC should fire when the user cancels the dialog.
     const callNames = invokeMock.mock.calls.map((c) => c[0]);
+    expect(callNames.filter((name) => name === "select_and_open_document")).toHaveLength(1);
     expect(callNames).not.toContain("read_document_content");
 
     expect(container.querySelector(".document-tab.is-active")?.textContent).toContain("Untitled");
+    expect(container.querySelector(".cm-content")?.textContent).toBe("unsaved changes");
+    expect(tauriEventMock.editorMenu.openAvailable).toBe(true);
+    expect(tauriEventMock.editorMenu.revision).toBeGreaterThan(cancelledRevision);
+  });
+
+  it("ignores an open event captured for another active tab", async () => {
+    await act(async () => root.render(<App />));
+    const originalRevision = tauriEventMock.editorMenu.revision;
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".new-tab-button")?.click();
+    });
+    expect(tauriEventMock.editorMenu.revision).toBeGreaterThan(originalRevision);
+
+    await act(async () => dispatchOpenMenu(originalRevision));
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain(
+      "select_and_open_document",
+    );
+    expect(container.querySelector(".document-tab.is-active")?.textContent).toContain("Untitled 2");
+
+    await act(async () => dispatchOpenMenu());
+    expect(container.querySelector(".document-tab.is-active")?.textContent).toContain("notes.txt");
   });
 
   it("switches to an existing tab when opening an already-open path", async () => {
@@ -915,10 +959,10 @@ describe("App open flow", () => {
       root.render(<App />);
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     expect(container.querySelectorAll(".document-tab")).toHaveLength(2);
@@ -945,9 +989,8 @@ describe("App open flow", () => {
       root.render(<App />);
     });
 
-    const openButton = container.querySelector<HTMLButtonElement>(".open-button");
     await act(async () => {
-      openButton?.click();
+      dispatchOpenMenu();
     });
 
     const notice = container.querySelector(".notice-error");
@@ -975,9 +1018,8 @@ describe("App open flow", () => {
     await act(async () => {
       root.render(<App />);
     });
-    const openButton = container.querySelector<HTMLButtonElement>(".open-button");
     await act(async () => {
-      openButton?.click();
+      dispatchOpenMenu();
     });
 
     expect(container.querySelector(".notice-error")?.textContent).toContain(message);
@@ -998,9 +1040,8 @@ describe("App open flow", () => {
     await act(async () => {
       root.render(<App />);
     });
-    const openButton = container.querySelector<HTMLButtonElement>(".open-button");
     await act(async () => {
-      openButton?.click();
+      dispatchOpenMenu();
     });
 
     expect(container.querySelector(".notice-error")?.textContent).toContain(
@@ -1026,16 +1067,15 @@ describe("App open flow", () => {
     await act(async () => {
       root.render(<App />);
     });
-    const openButton = container.querySelector<HTMLButtonElement>(".open-button");
     await act(async () => {
-      openButton?.click();
+      dispatchOpenMenu();
     });
 
     expect(
       container.querySelector<HTMLElement>(".cm-content")?.getAttribute("contenteditable"),
     ).toBe("false");
-    expect(openButton?.disabled).toBe(true);
-    openButton?.click();
+    expect(tauriEventMock.editorMenu.openAvailable).toBe(false);
+    await act(async () => dispatchOpenMenu());
     expect(
       invokeMock.mock.calls.filter((call) => call[0] === "select_and_open_document"),
     ).toHaveLength(1);
@@ -1163,10 +1203,10 @@ describe("App tab session", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     expect(container.querySelector(".document-tab.is-active")?.textContent).toContain(
       "doc-2.txt",
@@ -1231,10 +1271,10 @@ describe("App tab session", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     await emitExternalChange({ documentId: "doc-1", kind: "metadata" });
@@ -1307,10 +1347,10 @@ describe("App tab session", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     await emitWindowFocus();
@@ -1370,14 +1410,14 @@ describe("App tab session", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelectorAll<HTMLButtonElement>(".document-tab-select")[1]?.click();
     });
     await act(async () => editContent("dirty from focus"));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     await emitWindowFocus();
@@ -1427,10 +1467,10 @@ describe("App tab session", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelectorAll<HTMLButtonElement>(".document-tab-select")[1]?.click();
@@ -1559,7 +1599,7 @@ describe("App tab session", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     expect(tabTitles()).toEqual(["Untitled", "app.tsx"]);
@@ -1603,7 +1643,7 @@ describe("App tab session", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     expect(tabTitles()).toEqual(["Untitled", "diagram.mmd"]);
@@ -1643,7 +1683,7 @@ describe("App save entry", () => {
   async function openEditAndSave() {
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     const editable = container.querySelector<HTMLElement>(".cm-content");
@@ -1691,7 +1731,7 @@ describe("App save entry", () => {
       root.render(<App />);
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     const saveButton = container.querySelector<HTMLButtonElement>(".save-button");
     expect(saveButton?.disabled).toBe(true);
@@ -1713,10 +1753,10 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
-    expect(container.querySelector<HTMLButtonElement>(".open-button")?.disabled).toBe(true);
+    expect(tauriEventMock.editorMenu.openAvailable).toBe(false);
     expect(container.querySelector<HTMLButtonElement>(".save-button")?.disabled).toBe(true);
 
     await act(async () => {
@@ -1770,7 +1810,7 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     await act(async () => {
@@ -1948,7 +1988,7 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
@@ -2036,10 +2076,10 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
@@ -2114,7 +2154,7 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
@@ -2168,7 +2208,7 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
@@ -2229,7 +2269,7 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
@@ -2669,7 +2709,7 @@ describe("App save entry", () => {
     await act(async () => root.render(<App />));
     await emitWindowFocus();
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await emitWindowFocus();
     expect(
@@ -2717,7 +2757,7 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await emitWindowFocus();
     await vi.waitFor(() => expect(checkCount).toBe(1));
@@ -2768,7 +2808,7 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await emitWindowFocus();
     await emitWindowFocus();
@@ -2820,7 +2860,7 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await emitWindowFocus();
     await vi.waitFor(() => {
@@ -2892,7 +2932,7 @@ describe("App save entry", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await emitWindowFocus();
     await vi.waitFor(() => {
@@ -3059,7 +3099,7 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".markdown-wysiwyg-toggle")).toBeNull();
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     await vi.waitFor(() => {
@@ -3101,7 +3141,7 @@ describe("App Markdown preview", () => {
       throw new Error(`unexpected invoke ${cmd}`);
     });
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
+    await act(async () => dispatchOpenMenu());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     await act(async () => container.querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="1"] textarea')?.focus());
     await pressTableAction("Delete data row 1");
@@ -3134,7 +3174,7 @@ describe("App Markdown preview", () => {
       throw new Error(`unexpected invoke ${cmd}`);
     });
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
+    await act(async () => dispatchOpenMenu());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     await act(async () => container.querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="1"] textarea')?.focus());
     await pressTableAction("Delete column 2");
@@ -3192,7 +3232,7 @@ describe("App Markdown preview", () => {
       await act(async () => target.click());
     };
     await act(async () => root.render(<App />));
-    await click(".open-button");
+    await act(async () => dispatchOpenMenu());
     await click(".markdown-wysiwyg-toggle");
     await click('[aria-label="Insert table after block 1"]');
     expect(
@@ -3234,7 +3274,7 @@ describe("App Markdown preview", () => {
       throw new Error(`unexpected invoke ${cmd}`);
     });
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
+    await act(async () => dispatchOpenMenu());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     await act(async () => container.querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="1"] textarea')?.focus());
     const menu = await openTableMenu();
@@ -3286,7 +3326,7 @@ describe("App Markdown preview", () => {
       container.querySelector<HTMLTextAreaElement>(`[data-table-row="${row}"][data-table-column="${column}"] textarea`)!;
 
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
+    await act(async () => dispatchOpenMenu());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     expect(container.querySelectorAll(".markdown-wysiwyg-editor table")).toHaveLength(2);
 
@@ -3325,7 +3365,7 @@ describe("App Markdown preview", () => {
     document.body.append(container);
     root = createRoot(container);
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
+    await act(async () => dispatchOpenMenu());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     expect(container.querySelectorAll("table")[0]?.querySelectorAll("thead th")).toHaveLength(4);
     expect(container.querySelectorAll("table")[0]?.querySelectorAll("tbody tr")).toHaveLength(3);
@@ -3361,7 +3401,7 @@ describe("App Markdown preview", () => {
       throw new Error(`unexpected invoke ${cmd}`);
     });
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
+    await act(async () => dispatchOpenMenu());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     if (change === "readOnly") {
       expect(await openTableMenu(container.querySelector("tbody td"))).toBeNull();
@@ -3405,7 +3445,7 @@ describe("App Markdown preview", () => {
       throw new Error(`unexpected invoke ${cmd}`);
     });
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
+    await act(async () => dispatchOpenMenu());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     const field = container.querySelector<HTMLTextAreaElement>("tbody textarea")!;
     await act(async () => {
@@ -3439,7 +3479,7 @@ describe("App Markdown preview", () => {
       throw new Error(`unexpected invoke ${cmd}`);
     });
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
+    await act(async () => dispatchOpenMenu());
     await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
     const old = captured!;
     expect(old).toBeTypeOf("function");
@@ -3477,7 +3517,7 @@ describe("App Markdown preview", () => {
       throw new Error(`unexpected invoke ${cmd}`);
     });
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelector<HTMLButtonElement>(".open-button")?.click());
+    await act(async () => dispatchOpenMenu());
     await vi.waitFor(() => expect(container.querySelector(".statusbar-language")?.textContent).toBe("Markdown"));
     for (let i = 0; i < 2; i += 1) {
       await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
@@ -3518,7 +3558,7 @@ describe("App Markdown preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     await vi.waitFor(() => {
@@ -3600,7 +3640,7 @@ describe("App Markdown preview", () => {
     try {
       await act(async () => root.render(<App />));
       await act(async () => {
-        container.querySelector<HTMLButtonElement>(".open-button")?.click();
+        dispatchOpenMenu();
       });
       await act(async () => {
         container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
@@ -3710,7 +3750,7 @@ describe("App Markdown preview", () => {
     try {
       await act(async () => root.render(<App />));
       await act(async () => {
-        container.querySelector<HTMLButtonElement>(".open-button")?.click();
+        dispatchOpenMenu();
       });
       await act(async () => {
         container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
@@ -3803,7 +3843,7 @@ describe("App Markdown preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await vi.waitFor(() => {
       expect(container.querySelector(".statusbar-language")?.textContent).toBe(
@@ -3922,7 +3962,7 @@ describe("App Markdown preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await vi.waitFor(() => {
       expect(container.querySelector(".statusbar-language")?.textContent).toBe(
@@ -3989,7 +4029,7 @@ describe("App Markdown preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await vi.waitFor(() => {
       expect(container.querySelector(".statusbar-language")?.textContent).toBe(
@@ -4038,7 +4078,7 @@ describe("App Markdown preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     await vi.waitFor(() => {
@@ -4159,7 +4199,7 @@ const kept = true;
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
@@ -4206,7 +4246,7 @@ const kept = true;
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
@@ -4275,7 +4315,7 @@ const answer = 42;
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
@@ -4364,7 +4404,7 @@ describe("App Mermaid preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     await vi.waitFor(() => {
@@ -4424,7 +4464,7 @@ describe("App Mermaid preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".mermaid-preview-toggle")?.click();
@@ -4481,7 +4521,7 @@ describe("App Mermaid preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".mermaid-preview-toggle")?.click();
@@ -4521,7 +4561,7 @@ describe("App Mermaid preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".mermaid-preview-toggle")?.click();
@@ -4585,7 +4625,7 @@ describe("App window close protection", () => {
     await act(async () => root.render(<App />));
     if (openDocument) {
       await act(async () => {
-        container.querySelector<HTMLButtonElement>(".open-button")?.click();
+        dispatchOpenMenu();
       });
     }
     const editable = container.querySelector<HTMLElement>(".cm-content");
@@ -4687,11 +4727,11 @@ describe("App window close protection", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => editActiveContent("first edited"));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => editActiveContent("second edited"));
     expect(tabTitles()).toEqual(["Untitled", "a.txt", "b.txt"]);
@@ -4924,7 +4964,7 @@ describe("App window close protection", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await emitWindowFocus();
     await vi.waitFor(() => {
@@ -5054,7 +5094,7 @@ describe("App window close protection", () => {
     expect(tauriWindowMock.close).not.toHaveBeenCalled();
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     expect(container.querySelector(".document-tab.is-active")?.textContent).toContain(
       "b.txt",
@@ -5958,7 +5998,7 @@ describe("App bottom-right format settings", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     expect(
@@ -6017,7 +6057,7 @@ describe("App bottom-right format settings", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
@@ -6110,7 +6150,7 @@ describe("App bottom-right format settings", () => {
 
     // 未提交草稿就切换到文档 B。
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
 
     // 弹层关闭——旧草稿不再有可提交的入口，无法覆盖新文档格式。
@@ -6182,7 +6222,7 @@ describe("App Format", () => {
   async function openMarkdown(content: string, readOnly = false) {
     mockOpenMarkdown(content, readOnly);
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
   }
 
@@ -6421,7 +6461,7 @@ describe("App Format", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     const editable = container.querySelector<HTMLElement>(".cm-content");
     const view = editable === null ? null : EditorView.findFromDOM(editable);
@@ -6522,7 +6562,7 @@ describe("App Format", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
@@ -6614,7 +6654,7 @@ describe("App system file open flow", () => {
       root.render(<App />);
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await vi.waitFor(() => {
       expect(
@@ -6951,9 +6991,11 @@ describe("App session restore", () => {
       root.render(<App />);
     });
 
-    expect(
-      container.querySelector<HTMLButtonElement>(".open-button")?.disabled,
-    ).toBe(true);
+    expect(tauriEventMock.editorMenu.openAvailable).toBe(false);
+    await act(async () => dispatchOpenMenu());
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain(
+      "select_and_open_document",
+    );
     expect(
       container.querySelector<HTMLButtonElement>(".new-tab-button")?.disabled,
     ).toBe(true);
@@ -6965,9 +7007,7 @@ describe("App session restore", () => {
       resolveStep?.({ kind: "done" });
     });
 
-    expect(
-      container.querySelector<HTMLButtonElement>(".open-button")?.disabled,
-    ).toBe(false);
+    expect(tauriEventMock.editorMenu.openAvailable).toBe(true);
     expect(container.querySelector(".notice-loading")).toBeNull();
   });
 
@@ -7410,7 +7450,7 @@ describe("App session restore", () => {
     });
     // 中断解锁后用户经普通 Open 打开下一清单文件 b.txt。
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     expect(
       Array.from(
@@ -7837,7 +7877,7 @@ describe("App word wrap preference", () => {
       root.render(<App />);
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     // Preview 模式下仍可切换偏好：左侧源码区立即生效。
     await act(async () => {
@@ -7900,7 +7940,7 @@ describe("App word wrap preference", () => {
       root.render(<App />);
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     expect(container.querySelector(".readonly-badge")).not.toBeNull();
 
@@ -8022,7 +8062,7 @@ describe("App cursor position in the status bar", () => {
       root.render(<App />);
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     expect(positionText()).toBe("Ln 1, Col 1");
 
@@ -8070,7 +8110,7 @@ describe("App cursor position in the status bar", () => {
       root.render(<App />);
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
@@ -8202,7 +8242,7 @@ describe("App column ruler", () => {
     expect(ruler()).not.toBeNull();
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     // Markdown Preview 左侧源码区仍显示标尺。
     await act(async () => {
@@ -8374,7 +8414,7 @@ describe("App syntax mode menu", () => {
     });
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await vi.waitFor(() => {
       expect(statusLanguage()).toBe("Plain Text");
@@ -8786,7 +8826,7 @@ describe("App syntax mode menu", () => {
       root.render(<App />);
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".open-button")?.click();
+      dispatchOpenMenu();
     });
     await vi.waitFor(() => {
       expect(statusLanguage()).toBe("Plain Text");

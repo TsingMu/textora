@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import "./App.css";
 import { prepareMarkdownExport, markdownExportFileName, mountMarkdownPrintSnapshot } from "./markdownExport";
@@ -80,7 +80,10 @@ import {
   updateOpenFilesManifest,
   initializeColumnRulerMenu,
   initializeWordWrapMenu,
+  syncEditorMenu,
   updateSyntaxMenu,
+  EDITOR_MENU_COMMAND_EVENT,
+  type EditorMenuCommand,
   type DocumentCommandError,
   EXTERNAL_DOCUMENT_CHANGED_EVENT,
   type ExternalDocumentChanged,
@@ -132,6 +135,7 @@ const initialPlaceholderTabId = initialTabs.tabs[0].tabId;
 // mock 拿到原生模块。收敛到单一导入点可保证两个菜单监听拿到同一（被 mock 的）模块。
 let tauriEventModulePromise: Promise<typeof import("@tauri-apps/api/event")> | null =
   null;
+let editorMenuRevision = 0;
 
 function importTauriEventApi(): Promise<typeof import("@tauri-apps/api/event")> {
   tauriEventModulePromise ??= import("@tauri-apps/api/event");
@@ -334,6 +338,12 @@ function App() {
   );
   // 原生 View > Syntax 监听注册完成后置位；此前不同步菜单，菜单保持初始禁用。
   const [syntaxMenuArmed, setSyntaxMenuArmed] = useState(false);
+  const [editorMenuArmed, setEditorMenuArmed] = useState(false);
+  const openMenuContextRef = useRef<{
+    revision: number;
+    tabId: string;
+    documentId: string;
+  } | null>(null);
   const sessionRef = useRef(session);
   const tabSessionRef = useRef(tabSession);
   const fileMissingPendingRef = useRef<FileMissingTarget | null>(
@@ -1826,15 +1836,6 @@ function App() {
     }
   }
 
-  function handleOpenClick() {
-    if (isBusy(session)) {
-      return;
-    }
-    const tabId = tabSession.activeTabId;
-    updateTabDocument(tabId, (current) => startLoading(current));
-    void runOpenPipeline(tabId);
-  }
-
   function tabsAreLocked(): boolean {
     return (
       systemOpenInFlight ||
@@ -2336,6 +2337,70 @@ function App() {
     closeConfirmPending;
   busyRef.current = busy;
 
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      try {
+        const { listen } = await importTauriEventApi();
+        if (cancelled) return;
+        const stopListening = await listen<EditorMenuCommand>(
+          EDITOR_MENU_COMMAND_EVENT,
+          ({ payload }) => {
+            const context = openMenuContextRef.current;
+            const state = tabSessionRef.current;
+            if (
+              cancelled ||
+              payload?.command !== "open" ||
+              context === null ||
+              payload.revision !== context.revision ||
+              state.activeTabId !== context.tabId ||
+              activeDocument(state).id !== context.documentId ||
+              busyRef.current ||
+              systemOpenDrainRef.current ||
+              closeConfirmPendingRef.current ||
+              fileMissingPendingRef.current !== null
+            ) {
+              return;
+            }
+
+            // 在选择文件前提交打开中状态，使重复或迟到的菜单事件立即失效。
+            flushSync(() => {
+              updateTabDocument(context.tabId, (current) => startLoading(current));
+            });
+            void runOpenPipeline(context.tabId);
+          },
+        );
+        if (cancelled) {
+          stopListening();
+          return;
+        }
+        unlisten = stopListening;
+        setEditorMenuArmed(true);
+      } catch {
+        // 监听未注册时，原生打开项维持禁用。
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const menuTabId = tabSession.activeTabId;
+  const menuDocumentId = session.id;
+  useLayoutEffect(() => {
+    if (!editorMenuArmed) return;
+    const revision = ++editorMenuRevision;
+    openMenuContextRef.current = busy
+      ? null
+      : { revision, tabId: menuTabId, documentId: menuDocumentId };
+    void syncEditorMenu(revision, !busy).catch(() => {});
+    return () => {
+      openMenuContextRef.current = null;
+    };
+  }, [editorMenuArmed, busy, menuTabId, menuDocumentId]);
+
   // 恢复和现有模态结束后串行消费系统文件队列。revision 只表示“可能有新请求”；一次
   // drain 会读到队列为空，attempted 门禁避免 in-flight 状态自身触发空轮询循环。
   useEffect(() => {
@@ -2582,15 +2647,6 @@ function App() {
             </span>
             <span>Textora</span>
           </div>
-          <button
-            type="button"
-            className="open-button"
-            onClick={handleOpenClick}
-            disabled={busy}
-            aria-label="Open a text file"
-          >
-            Open…
-          </button>
           <button
             type="button"
             className="save-button"

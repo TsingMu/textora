@@ -1027,26 +1027,6 @@ textarea {
   gap: 14px;
 }
 
-.open-button {
-  padding: 4px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  background: var(--surface-raised);
-  color: inherit;
-  font-size: 12px;
-  cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
-}
-
-.open-button:hover:not(:disabled) {
-  border-color: var(--accent);
-}
-
-.open-button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 .save-button {
   padding: 4px 12px;
   border: 1px solid var(--border-subtle);
@@ -1458,7 +1438,6 @@ textarea {
     color: #cfc6b8;
   }
 
-  .open-button,
   .save-as-button,
   .column-sequence-button,
   .format-fence-button,
@@ -1469,7 +1448,6 @@ textarea {
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.025);
   }
 
-  .open-button:hover:not(:disabled),
   .save-as-button:hover:not(:disabled),
   .column-sequence-button:hover:not(:disabled),
   .format-fence-button:hover:not(:disabled),
