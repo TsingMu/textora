@@ -43,6 +43,130 @@ describe("MarkdownWysiwygEditor", () => {
     container.remove();
   });
 
+  it("inserts the selected dimensions once, focuses the new header and leaves adjacent content intact", async () => {
+    const changed = vi.fn();
+    function Document() {
+      const [source, setSource] = useState("# Before\n\nAfter");
+      return (
+        <MarkdownWysiwygEditor
+          content={source}
+          onChange={(next) => {
+            changed(next);
+            setSource(next);
+          }}
+        />
+      );
+    }
+    await act(async () => root.render(<Document />));
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Insert table after block 1"]',
+    )!;
+    await act(async () => trigger.click());
+    const form = container.querySelector<HTMLFormElement>(
+      ".wysiwyg-insert-table-form",
+    )!;
+    const [columns, rows] = form.querySelectorAll("input");
+    expect([columns.value, rows.value]).toEqual(["3", "2"]);
+    expect(document.activeElement).toBe(columns);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!.call(columns, "4");
+      columns.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )!.set!.call(rows, "3");
+      rows.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const insert = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
+    await act(async () => {
+      insert.click();
+      insert.click();
+    });
+    expect(changed).toHaveBeenCalledExactlyOnceWith(
+      "# Before\n\n|  |  |  |  |\n| --- | --- | --- | --- |\n|  |  |  |  |\n|  |  |  |  |\n\nAfter",
+    );
+    expect(document.activeElement).toBe(
+      container.querySelector("table th textarea"),
+    );
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(2);
+  });
+
+  it("cancels without changes and invalidates an open size form when the source or lock changes", async () => {
+    const changed = vi.fn();
+    const render = (content: string, disabled = false) =>
+      act(async () =>
+        root.render(
+          <MarkdownWysiwygEditor
+            content={content}
+            disabled={disabled}
+            onChange={changed}
+          />,
+        ),
+      );
+    const trigger = () =>
+      container.querySelector<HTMLButtonElement>(
+        ".wysiwyg-insert-table-trigger",
+      )!;
+    const open = () => act(async () => trigger().click());
+    const confirm = () =>
+      container.querySelector<HTMLButtonElement>(
+        '.wysiwyg-insert-table-form [type="submit"]',
+      )!;
+    await render("Original");
+    await open();
+    await act(async () =>
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      ),
+    );
+    expect(container.querySelector("[role=dialog]")).toBeNull();
+    expect(document.activeElement).toBe(trigger());
+    await open();
+    const stale = confirm();
+    await render("Changed");
+    await render("Original");
+    await act(async () => stale.click());
+    expect(confirm()).toBeNull();
+    await open();
+    await render("Original", true);
+    expect(trigger().disabled).toBe(true);
+    expect(confirm()).toBeNull();
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("keeps the insert command out of an in-progress paragraph composition", async () => {
+    const changed = vi.fn();
+    await act(async () =>
+      root.render(
+        <MarkdownWysiwygEditor content="Original" onChange={changed} />,
+      ),
+    );
+    const field = container.querySelector(
+      '[contenteditable="plaintext-only"]',
+    )!;
+    const trigger = container.querySelector<HTMLButtonElement>(
+      ".wysiwyg-insert-table-trigger",
+    )!;
+    await act(async () =>
+      field.dispatchEvent(
+        new CompositionEvent("compositionstart", { bubbles: true }),
+      ),
+    );
+    await act(async () => trigger.click());
+    expect(container.querySelector("[role=dialog]")).toBeNull();
+    await act(async () =>
+      field.dispatchEvent(
+        new CompositionEvent("compositionend", { bubbles: true }),
+      ),
+    );
+    await act(async () => trigger.click());
+    expect(container.querySelector("[role=dialog]")).not.toBeNull();
+    expect(changed).not.toHaveBeenCalled();
+  });
+
   it("keeps a controlled editor editable through incomplete heading input", async () => {
     const onChange = vi.fn();
     function EditableDocument() {

@@ -1,8 +1,12 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
+  useMemo,
   useRef,
+  useState,
   type TextareaHTMLAttributes,
 } from "react";
 
@@ -19,8 +23,17 @@ import {
   changeMarkdownTableRow,
   replaceMarkdownTableCell,
 } from "./markdownTable";
-import { MarkdownWysiwygTableEditor, type TableInteraction } from "./MarkdownWysiwygTableEditor";
+import {
+  MarkdownWysiwygTableEditor,
+  type TableInteraction,
+} from "./MarkdownWysiwygTableEditor";
 import { MarkdownWysiwygInlineEditor } from "./MarkdownWysiwygInlineEditor";
+import {
+  insertWysiwygTable,
+  maxInsertTableColumns,
+  maxInsertTableRows,
+  readTableDimension,
+} from "./markdownWysiwygInsertTable";
 
 type MarkdownWysiwygEditorProps = {
   content: string;
@@ -33,12 +46,39 @@ export function MarkdownWysiwygEditor({
   disabled = false,
   onChange,
 }: MarkdownWysiwygEditorProps) {
-  const { blocks, ranges } = parseMarkdownWysiwygDocument(content);
+  const parsed = useMemo(
+    () => parseMarkdownWysiwygDocument(content),
+    [content],
+  );
+  const { blocks, ranges } = parsed;
+  const host = useRef<HTMLDivElement>(null);
+  const insertFormTitle = useId();
+  type InsertTarget = {
+    index: number;
+    source: string;
+    origin: HTMLButtonElement;
+  };
+  const [insertTarget, setInsertTarget] = useState<InsertTarget | null>(null);
+  const currentInsert = useRef<InsertTarget | null>(null);
+  const insertedFocus = useRef<{
+    source: string;
+    previousSource: string;
+    from: number;
+  } | null>(null);
+  const [insertFailure, setInsertFailure] = useState(false);
+  const [columnCount, setColumnCount] = useState("3");
+  const [rowCount, setRowCount] = useState("2");
+  const columnInput = useRef<HTMLInputElement>(null);
+  const restoreInsertFocus = useRef<HTMLButtonElement | null>(null);
   const expectedContent = useRef(content);
   const documentRevision = useRef(0);
-  const tableInteraction = useRef<TableInteraction>({ dismissMenu: null, confirmation: null }).current;
-  const composing = useRef<{ input: HTMLTextAreaElement; source: string } | null>(null);
-  if (disabled || (composing.current && composing.current.source !== content)) composing.current = null;
+  const tableInteraction = useRef<TableInteraction>({
+    dismissMenu: null,
+    confirmation: null,
+  }).current;
+  const composing = useRef<{ input: HTMLElement; source: string } | null>(null);
+  if (disabled || (composing.current && composing.current.source !== content))
+    composing.current = null;
   if (content !== expectedContent.current) {
     expectedContent.current = content;
     documentRevision.current += 1;
@@ -48,6 +88,175 @@ export function MarkdownWysiwygEditor({
     expectedContent.current = next;
     return true;
   };
+
+  const activeInsert =
+    !disabled && insertTarget?.source === content ? insertTarget : null;
+  useLayoutEffect(() => {
+    if (!activeInsert && insertTarget) {
+      currentInsert.current = null;
+      setInsertTarget(null);
+    }
+  }, [activeInsert, insertTarget]);
+  useLayoutEffect(() => {
+    if (activeInsert) columnInput.current?.focus();
+    else if (restoreInsertFocus.current) {
+      const origin = restoreInsertFocus.current;
+      restoreInsertFocus.current = null;
+      if (!disabled && origin.isConnected) origin.focus();
+    }
+  }, [activeInsert, disabled]);
+  useLayoutEffect(() => {
+    const request = insertedFocus.current;
+    if (!request) return;
+    if (!disabled && request.source === content) {
+      insertedFocus.current = null;
+      host.current
+        ?.querySelector<HTMLTextAreaElement>(
+          `[data-table-source-start="${request.from}"] [data-table-row="-1"][data-table-column="0"] textarea`,
+        )
+        ?.focus();
+    } else if (disabled || request.previousSource !== content) {
+      insertedFocus.current = null;
+    }
+  });
+  useLayoutEffect(
+    () => () => {
+      currentInsert.current = null;
+      insertedFocus.current = null;
+    },
+    [],
+  );
+
+  const columns = readTableDimension(columnCount, maxInsertTableColumns);
+  const rows = readTableDimension(rowCount, maxInsertTableRows);
+  const closeInsert = (target: InsertTarget) => {
+    if (currentInsert.current !== target) return false;
+    currentInsert.current = null;
+    setInsertTarget(null);
+    return true;
+  };
+  const beginInsert = (index: number, origin: HTMLButtonElement) => {
+    if (
+      disabled ||
+      currentInsert.current ||
+      composing.current?.input.isConnected ||
+      tableInteraction.confirmation ||
+      expectedContent.current !== content
+    )
+      return;
+    tableInteraction.dismissMenu?.();
+    const target = { index, source: content, origin };
+    currentInsert.current = target;
+    setInsertFailure(false);
+    setColumnCount("3");
+    setRowCount("2");
+    setInsertTarget(target);
+  };
+  const cancelInsert = (target: InsertTarget) => {
+    if (closeInsert(target)) restoreInsertFocus.current = target.origin;
+  };
+  const confirmInsert = (target: InsertTarget) => {
+    if (
+      disabled ||
+      composing.current?.input.isConnected ||
+      tableInteraction.confirmation ||
+      target.source !== content ||
+      expectedContent.current !== content ||
+      columns === null ||
+      rows === null ||
+      !closeInsert(target)
+    )
+      return;
+    const next = insertWysiwygTable(content, parsed, target.index, {
+      columns,
+      rows,
+    });
+    if (next === null || !submit(next.source)) {
+      setInsertFailure(true);
+      restoreInsertFocus.current = target.origin;
+      return;
+    }
+    insertedFocus.current = { ...next, previousSource: content };
+  };
+  const insertSlot = (index: number) => (
+    <div
+      className={`wysiwyg-insert-table-slot${blocks.length === 0 ? " is-empty" : ""}`}
+    >
+      <button
+        type="button"
+        className="wysiwyg-insert-table-trigger"
+        aria-label={
+          blocks.length === 0
+            ? "Insert table into empty document"
+            : index === 0
+              ? "Insert table at start of document"
+              : index === blocks.length
+                ? "Insert table at end of document"
+                : `Insert table after block ${index}`
+        }
+        aria-expanded={activeInsert?.index === index}
+        disabled={disabled}
+        hidden={activeInsert?.index === index}
+        onPointerDown={(event) => {
+          if (composing.current?.input.isConnected) event.preventDefault();
+        }}
+        onClick={(event) => beginInsert(index, event.currentTarget)}
+      >
+        Insert table…
+      </button>
+      {activeInsert?.index === index && (
+        <form
+          className="wysiwyg-insert-table-form"
+          role="dialog"
+          aria-labelledby={insertFormTitle}
+          onSubmit={(event) => {
+            event.preventDefault();
+            confirmInsert(activeInsert);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.stopPropagation();
+              cancelInsert(activeInsert);
+            }
+          }}
+        >
+          <div id={insertFormTitle}>Insert table</div>
+          <label>
+            Columns
+            <input
+              ref={columnInput}
+              inputMode="numeric"
+              value={columnCount}
+              aria-invalid={columns === null}
+              onChange={(event) => setColumnCount(event.target.value)}
+            />
+          </label>
+          <label>
+            Rows (including header)
+            <input
+              inputMode="numeric"
+              value={rowCount}
+              aria-invalid={rows === null}
+              onChange={(event) => setRowCount(event.target.value)}
+            />
+          </label>
+          <button type="submit" disabled={columns === null || rows === null}>
+            Insert
+          </button>
+          <button type="button" onClick={() => cancelInsert(activeInsert)}>
+            Cancel
+          </button>
+          {(columns === null || rows === null) && (
+            <div role="status">
+              Enter 1–{maxInsertTableColumns} columns and 1–{maxInsertTableRows}{" "}
+              rows.
+            </div>
+          )}
+        </form>
+      )}
+    </div>
+  );
 
   function updateBlock(index: number, block: MarkdownWysiwygBlock) {
     if (disabled) return;
@@ -64,11 +273,17 @@ export function MarkdownWysiwygEditor({
 
   return (
     <div
+      ref={host}
       className="markdown-wysiwyg-editor"
       aria-label="Markdown WYSIWYG editor"
       onCompositionStartCapture={(event) => {
-        if (event.target instanceof HTMLTextAreaElement && !event.target.disabled &&
-            event.target.closest(".markdown-wysiwyg-table")) {
+        if (
+          !disabled &&
+          event.target instanceof HTMLElement &&
+          event.target.matches(
+            "textarea:not(:disabled), [contenteditable=true], [contenteditable=plaintext-only]",
+          )
+        ) {
           composing.current = { input: event.target, source: content };
         }
       }}
@@ -76,81 +291,96 @@ export function MarkdownWysiwygEditor({
         if (composing.current?.input === event.target) composing.current = null;
       }}
     >
+      {insertFailure && (
+        <p role="status">
+          A table cannot be inserted safely here. Choose another position.
+        </p>
+      )}
       {blocks.length === 0 ? (
-        <AutoGrowTextarea
-          className="markdown-wysiwyg-empty"
-          value=""
-          disabled={disabled}
-          aria-label="Empty Markdown document"
-          placeholder="Start writing Markdown…"
-          onChange={(value) => onChange(value)}
-        />
+        <>
+          {insertSlot(0)}
+          <AutoGrowTextarea
+            className="markdown-wysiwyg-empty"
+            value=""
+            disabled={disabled}
+            aria-label="Empty Markdown document"
+            placeholder="Start writing Markdown…"
+            onChange={(value) => onChange(value)}
+          />
+        </>
       ) : (
-        blocks.map((block, index) =>
-          block.type === "table" ? (
-            <MarkdownWysiwygTableEditor
-              key={`${index}:table`}
-              table={block.table}
-              disabled={disabled}
-              contextRevision={documentRevision.current}
-              documentSource={content}
-              interaction={tableInteraction}
-              isEditorComposing={() => composing.current?.input.isConnected === true}
-              onRowChange={(command) => {
-                if (disabled) return null;
-                const next = changeMarkdownTableRow(
-                  content,
-                  block.table,
-                  command,
-                );
-                return next !== null && submit(next) ? next : null;
-              }}
-              onColumnChange={(command) => {
-                if (disabled) return null;
-                const next = changeMarkdownTableColumn(
-                  content,
-                  block.table,
-                  command,
-                );
-                return next !== null && submit(next) ? next : null;
-              }}
-              onAlignmentChange={(column, alignment) => {
-                if (disabled) return null;
-                const next = changeMarkdownTableAlignment(
-                  content,
-                  block.table,
-                  column,
-                  alignment,
-                );
-                return next !== null && submit(next) ? next : null;
-              }}
-              onCellChange={(row, column, inlineSource) => {
-                if (disabled) return false;
-                const next = replaceMarkdownTableCell(
-                  content,
-                  block.table,
-                  row,
-                  column,
-                  inlineSource,
-                );
-                if (next === null) return false;
-                return next === content || submit(next);
-              }}
-            />
-          ) : (
-            <MarkdownWysiwygBlockEditor
-              key={`${index}:${block.type}`}
-              block={block}
-              disabled={disabled}
-              onChange={(nextBlock) => updateBlock(index, nextBlock)}
-            />
-          ),
-        )
+        <>
+          {blocks.map((block, index) => (
+            <Fragment key={`${index}:${block.type}`}>
+              {insertSlot(index)}
+              {block.type === "table" ? (
+                <MarkdownWysiwygTableEditor
+                  key={`${index}:table`}
+                  table={block.table}
+                  disabled={disabled}
+                  contextRevision={documentRevision.current}
+                  documentSource={content}
+                  interaction={tableInteraction}
+                  isEditorComposing={() =>
+                    composing.current?.input.isConnected === true
+                  }
+                  onRowChange={(command) => {
+                    if (disabled) return null;
+                    const next = changeMarkdownTableRow(
+                      content,
+                      block.table,
+                      command,
+                    );
+                    return next !== null && submit(next) ? next : null;
+                  }}
+                  onColumnChange={(command) => {
+                    if (disabled) return null;
+                    const next = changeMarkdownTableColumn(
+                      content,
+                      block.table,
+                      command,
+                    );
+                    return next !== null && submit(next) ? next : null;
+                  }}
+                  onAlignmentChange={(column, alignment) => {
+                    if (disabled) return null;
+                    const next = changeMarkdownTableAlignment(
+                      content,
+                      block.table,
+                      column,
+                      alignment,
+                    );
+                    return next !== null && submit(next) ? next : null;
+                  }}
+                  onCellChange={(row, column, inlineSource) => {
+                    if (disabled) return false;
+                    const next = replaceMarkdownTableCell(
+                      content,
+                      block.table,
+                      row,
+                      column,
+                      inlineSource,
+                    );
+                    if (next === null) return false;
+                    return next === content || submit(next);
+                  }}
+                />
+              ) : (
+                <MarkdownWysiwygBlockEditor
+                  key={`${index}:${block.type}`}
+                  block={block}
+                  disabled={disabled}
+                  onChange={(nextBlock) => updateBlock(index, nextBlock)}
+                />
+              )}
+            </Fragment>
+          ))}
+          {insertSlot(blocks.length)}
+        </>
       )}
     </div>
   );
 }
-
 function MarkdownWysiwygBlockEditor({
   block,
   disabled,

@@ -426,6 +426,7 @@ export function MarkdownWysiwygTableEditor({
   return (
     <div
       className="markdown-wysiwyg-table-block"
+      data-table-source-start={table.from}
       ref={host}
       onCompositionStartCapture={(event) => {
         if (

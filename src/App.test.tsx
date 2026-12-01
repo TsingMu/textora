@@ -3153,6 +3153,71 @@ describe("App Markdown preview", () => {
     expect(editable ? EditorView.findFromDOM(editable)?.state.doc.toString() : null).toBe(saved);
   });
 
+  it("creates a Markdown table, edits its focused header and saves the same table shown in Preview", async () => {
+    const original = "# Before\n\nAfter";
+    const descriptor = {
+      id: "new-table-doc",
+      path: "/tmp/new-table.md",
+      displayName: "new-table.md",
+      byteCount: original.length,
+      encoding: { utf8: { bom: false } },
+      lineEnding: "lf",
+      fingerprint: { sizeBytes: original.length, sha256: "original" },
+      readOnly: false,
+    };
+    let source = original;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "health_check")
+        return { service: "document-core", version: "0.1.0" };
+      if (command === "select_and_open_document") return descriptor;
+      if (command === "read_document_content")
+        return new TextEncoder().encode(source).buffer;
+      if (command === "save_document") {
+        source = new TextDecoder().decode(args as Uint8Array);
+        return {
+          ...descriptor,
+          byteCount: source.length,
+          fingerprint: { sizeBytes: source.length, sha256: "saved" },
+        };
+      }
+      throw new Error(`unexpected invoke ${command}`);
+    });
+    const click = async (selector: string) => {
+      const target = container.querySelector<HTMLButtonElement>(selector);
+      if (!target) throw new Error(`missing ${selector}`);
+      await act(async () => target.click());
+    };
+    await act(async () => root.render(<App />));
+    await click(".open-button");
+    await click(".markdown-wysiwyg-toggle");
+    await click('[aria-label="Insert table after block 1"]');
+    expect(
+      container.querySelector<HTMLButtonElement>(".save-button")?.disabled,
+    ).toBe(true);
+    await click('.wysiwyg-insert-table-form [type="submit"]');
+    const header =
+      container.querySelector<HTMLTextAreaElement>("table th textarea")!;
+    expect(document.activeElement).toBe(header);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!.call(header, "Name");
+      header.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(".save-button");
+    expect(source).toBe(
+      "# Before\n\n|  Name|  |  |\n| --- | --- | --- |\n|  |  |  |\n\nAfter",
+    );
+    await click(".markdown-preview-toggle");
+    expect(
+      container.querySelector(".markdown-preview-content th")?.textContent,
+    ).toBe("Name");
+    expect(
+      container.querySelectorAll(".markdown-preview-content td"),
+    ).toHaveLength(3);
+  });
+
   it("applies column alignment end to end and saves the same separator change", async () => {
     const original = "# Title\n\n| H | B |\n| :---: | --- |\n| one | 一 |\n| two | 二 |\n\ntail\n";
     const descriptor = { id: "align-doc", path: "/tmp/align.md", displayName: "align.md", byteCount: original.length, encoding: { utf8: { bom: false } }, lineEnding: "lf", fingerprint: { sizeBytes: original.length, sha256: "align" }, readOnly: false };
