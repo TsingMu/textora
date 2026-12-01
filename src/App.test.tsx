@@ -47,6 +47,7 @@ const tauriEventMock = vi.hoisted(() => ({
       ) => void)
     | undefined,
   wordWrapHandler: undefined as ((payload: { enabled: boolean }) => void) | undefined,
+  columnRulerHandler: undefined as ((payload: { enabled: boolean }) => void) | undefined,
   syntaxModeHandler: undefined as ((payload: { mode: string }) => void) | undefined,
   systemOpenHandler: undefined as (() => void) | undefined,
   unlisten: vi.fn(),
@@ -138,6 +139,8 @@ vi.mock("@tauri-apps/api/event", () => ({
       tauriEventMock.externalChangeHandler = (payload) => handler({ payload });
     } else if (event === "textora-word-wrap-changed") {
       tauriEventMock.wordWrapHandler = (payload) => handler({ payload });
+    } else if (event === "textora-column-ruler-changed") {
+      tauriEventMock.columnRulerHandler = (payload) => handler({ payload });
     } else if (event === "textora-syntax-mode-changed") {
       tauriEventMock.syntaxModeHandler = (payload) => handler({ payload });
     } else if (event === "textora-system-open-requested") {
@@ -253,7 +256,7 @@ function setupInvoke() {
     if (cmd === "request_app_exit") {
       return undefined;
     }
-    if (cmd === "initialize_word_wrap_menu") {
+    if (cmd === "initialize_word_wrap_menu" || cmd === "initialize_column_ruler_menu") {
       return undefined;
     }
     if (cmd === "update_syntax_menu") {
@@ -337,6 +340,7 @@ function resetTauriWindowMock() {
   tauriEventMock.exitRequestedHandler = undefined;
   tauriEventMock.externalChangeHandler = undefined;
   tauriEventMock.wordWrapHandler = undefined;
+  tauriEventMock.columnRulerHandler = undefined;
   tauriEventMock.syntaxModeHandler = undefined;
   tauriEventMock.systemOpenHandler = undefined;
   tauriEventMock.unlisten.mockReset();
@@ -8126,6 +8130,42 @@ describe("App column ruler", () => {
     });
   }
 
+  async function emitColumnRuler(enabled: boolean) {
+    await vi.waitFor(() => {
+      expect(tauriEventMock.columnRulerHandler).toBeTypeOf("function");
+    });
+    await act(async () => tauriEventMock.columnRulerHandler?.({ enabled }));
+  }
+
+  it("restores the independently stored ruler value before enabling its native menu", async () => {
+    window.localStorage.setItem("textora.columnRulerVisible", "false");
+    await act(async () => root.render(<App />));
+    expect(invokeMock).toHaveBeenCalledWith("initialize_column_ruler_menu", { enabled: false });
+    expect(ruler()).toBeNull();
+    expect(container.querySelector(".cm-lineWrapping")).toBeNull();
+    await emitColumnRuler(true);
+    expect(ruler()).not.toBeNull();
+    expect(window.localStorage.getItem("textora.columnRulerVisible")).toBe("true");
+    expect(window.localStorage.getItem("textora.wordWrapEnabled")).toBe("false");
+  });
+
+  it("falls back to showing the ruler and keeps a later toggle when storage writes fail", async () => {
+    const storage = window.localStorage;
+    storage.setItem("textora.columnRulerVisible", "invalid");
+    await act(async () => root.render(<App />));
+    expect(invokeMock).toHaveBeenCalledWith("initialize_column_ruler_menu", { enabled: true });
+    expect(ruler()).not.toBeNull();
+    const fail = vi.spyOn(storage, "setItem").mockImplementation(() => { throw new Error("storage unavailable"); });
+    try {
+      await emitColumnRuler(false);
+      expect(ruler()).toBeNull();
+      expect(container.querySelector(".cm-lineWrapping")).toBeNull();
+      expect(storage.getItem("textora.columnRulerVisible")).toBe("invalid");
+    } finally {
+      fail.mockRestore();
+    }
+  });
+
   it("shows the ruler in source and preview modes, hiding it in WYSIWYG and soft wrap", async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "health_check") {
@@ -8146,7 +8186,7 @@ describe("App column ruler", () => {
       if (cmd === "read_document_content") {
         return new TextEncoder().encode("# hi").buffer;
       }
-      if (cmd === "initialize_word_wrap_menu") {
+      if (cmd === "initialize_word_wrap_menu" || cmd === "initialize_column_ruler_menu") {
         return undefined;
       }
       if (cmd === "refresh_external_document") {
@@ -8176,14 +8216,28 @@ describe("App column ruler", () => {
     });
     expect(ruler()).toBeNull();
 
+    // 预先关闭偏好，即使当前 WYSIWYG 没有源码区，也应在返回 Preview 时应用。
+    await emitColumnRuler(false);
+
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
     });
+    expect(ruler()).toBeNull();
+    expect(container.querySelector(".statusbar-position")).not.toBeNull();
+    expect(container.querySelector<HTMLButtonElement>(".save-button")?.disabled).toBe(true);
+    await emitColumnRuler(true);
     expect(ruler()).not.toBeNull();
 
     // 重新开启软换行：标尺隐藏。
     await emitWordWrap(true);
     expect(ruler()).toBeNull();
+    await emitColumnRuler(false);
+    await emitWordWrap(false);
+    expect(ruler()).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>(".new-tab-button")?.click());
+    expect(ruler()).toBeNull();
+    await emitColumnRuler(true);
+    expect(ruler()).not.toBeNull();
   });
 });
 

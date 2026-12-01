@@ -78,6 +78,7 @@ import {
   selectAndOpenDocument,
   takeSystemOpenRequest,
   updateOpenFilesManifest,
+  initializeColumnRulerMenu,
   initializeWordWrapMenu,
   updateSyntaxMenu,
   type DocumentCommandError,
@@ -86,7 +87,7 @@ import {
   SYNTAX_MODE_CHANGED_EVENT,
   type SyntaxModeChanged,
   WORD_WRAP_CHANGED_EVENT,
-  type WordWrapChanged,
+  COLUMN_RULER_CHANGED_EVENT,
   type EncodingChoice,
   type HealthStatus,
   type KnownDocumentPath,
@@ -99,6 +100,10 @@ import {
   persistWordWrapPreference,
   readStoredWordWrapPreference,
 } from "./wordWrapPreference";
+import {
+  persistColumnRulerPreference,
+  readStoredColumnRulerPreference,
+} from "./columnRulerPreference";
 import type { CursorPosition } from "./cursorPosition";
 import {
   collectMarkdownBlockMap,
@@ -131,6 +136,45 @@ let tauriEventModulePromise: Promise<typeof import("@tauri-apps/api/event")> | n
 function importTauriEventApi(): Promise<typeof import("@tauri-apps/api/event")> {
   tauriEventModulePromise ??= import("@tauri-apps/api/event");
   return tauriEventModulePromise;
+}
+
+function useViewMenuPreference(
+  event: string,
+  initialize: (enabled: boolean) => Promise<void>,
+  read: () => boolean,
+  persist: (enabled: boolean) => void,
+): boolean {
+  const [enabled, setEnabled] = useState(read);
+  const latestEnabled = useRef(enabled);
+  latestEnabled.current = enabled;
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      try {
+        const { listen } = await importTauriEventApi();
+        if (cancelled) return;
+        const stopListening = await listen<{ enabled: boolean }>(event, ({ payload }) => {
+          if (cancelled || typeof payload?.enabled !== "boolean") return;
+          setEnabled(payload.enabled);
+          persist(payload.enabled);
+        });
+        if (cancelled) {
+          stopListening();
+          return;
+        }
+        unlisten = stopListening;
+        await initialize(latestEnabled.current);
+      } catch {
+        // The editor keeps the loaded preference. Native initialization enables the item on success.
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [event, initialize, persist]);
+  return enabled;
 }
 
 type ConflictOperationStatus = "idle" | "canceling" | "reloading" | "overwriting";
@@ -280,11 +324,16 @@ function App() {
   const [cursorPosition, setCursorPosition] = useState<CursorPosition | null>(
     null,
   );
-  // 应用级软换行偏好：首次渲染的状态初始化阶段同步读取，首个编辑器实例直接取得正确值。
-  const [wordWrapEnabled, setWordWrapEnabled] = useState(readStoredWordWrapPreference);
+  const wordWrapEnabled = useViewMenuPreference(
+    WORD_WRAP_CHANGED_EVENT, initializeWordWrapMenu,
+    readStoredWordWrapPreference, persistWordWrapPreference,
+  );
+  const columnRulerVisible = useViewMenuPreference(
+    COLUMN_RULER_CHANGED_EVENT, initializeColumnRulerMenu,
+    readStoredColumnRulerPreference, persistColumnRulerPreference,
+  );
   // 原生 View > Syntax 监听注册完成后置位；此前不同步菜单，菜单保持初始禁用。
   const [syntaxMenuArmed, setSyntaxMenuArmed] = useState(false);
-  const wordWrapEnabledRef = useRef(wordWrapEnabled);
   const sessionRef = useRef(session);
   const tabSessionRef = useRef(tabSession);
   const fileMissingPendingRef = useRef<FileMissingTarget | null>(
@@ -330,7 +379,6 @@ function App() {
   sessionRef.current = session;
   tabSessionRef.current = tabSession;
   fileMissingPendingRef.current = fileMissingPending;
-  wordWrapEnabledRef.current = wordWrapEnabled;
 
   function setSession(
     update:
@@ -867,41 +915,6 @@ function App() {
     }
     refreshAllExternalDocuments(() => false);
   }, [sessionRestore]);
-
-  // 原生 View > Word Wrap 启动同步：菜单初始禁用，先注册监听再以受限命令设置勾选并
-  // 启用，避免同步期间丢失用户点击或双向覆盖。运行期 Rust 读取点击后切换的勾选值发
-  // 单向事件，前端采用并 best-effort 持久化；初始化失败时菜单保持禁用，下次启动重试。
-  useEffect(() => {
-    let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    (async () => {
-      try {
-        const { listen } = await importTauriEventApi();
-        if (cancelled) {
-          return;
-        }
-        const stopListening = await listen<WordWrapChanged>(
-          WORD_WRAP_CHANGED_EVENT,
-          ({ payload }) => {
-            setWordWrapEnabled(payload.enabled);
-            persistWordWrapPreference(payload.enabled);
-          },
-        );
-        if (cancelled) {
-          stopListening();
-          return;
-        }
-        unlisten = stopListening;
-        await initializeWordWrapMenu(wordWrapEnabledRef.current);
-      } catch {
-        // 初始化失败：编辑器仍按前端偏好工作，菜单保持禁用。
-      }
-    })();
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, []);
 
   // 原生 View > Syntax 选择监听：先注册监听并武装同步，再由活动标签同步效应启用菜单，
   // 避免初始化窗口内丢失用户点击或产生不可信勾选。事件只携带固定模式清单内的明确
@@ -2785,6 +2798,7 @@ function App() {
                 onScroll={handleEditorScroll}
                 onCursorPosition={setCursorPosition}
                 wordWrapEnabled={wordWrapEnabled}
+                columnRulerVisible={columnRulerVisible}
               />
             </div>
           )}

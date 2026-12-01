@@ -75,6 +75,12 @@ export async function initializeWordWrapMenu(enabled: boolean): Promise<void> {
   return invoke<void>("initialize_word_wrap_menu", { enabled });
 }
 
+export const COLUMN_RULER_CHANGED_EVENT = "textora-column-ruler-changed";
+
+export async function initializeColumnRulerMenu(enabled: boolean): Promise<void> {
+  return invoke<void>("initialize_column_ruler_menu", { enabled });
+}
+
 export const SYNTAX_MODE_CHANGED_EVENT = "textora-syntax-mode-changed";
 
 /** 原生 `View > Syntax` 选择事件载荷：Rust 从固定模式 ID 表发出的明确模式。 */

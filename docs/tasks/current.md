@@ -12,6 +12,13 @@
 
 ## 最近完成
 
+### T06：独立显示或隐藏源码列标尺
+
+- **状态**：已完成
+- **开始日期 / 完成日期**：2026-12-01 / 2026-12-01
+- **TASK / RESULT**：[实现任务](T06-column-ruler-visibility/TASK.md) / [验收记录](T06-column-ruler-visibility/RESULT.md)
+- **结果与验证**：新增 `View > Show Column Ruler`。753 项前端检查、176 项 Rust 测试、release 构建及 macOS 菜单、重启和选区保留验收通过。
+
 ### T05：在所见即所得模式中新建 Markdown 表格
 
 - **状态**：已完成
@@ -25,10 +32,3 @@
 - **开始日期 / 完成日期**：2026-11-30 / 2026-12-01
 - **TASK / RESULT**：[实现任务](T04-wysiwyg-table-context-menu/TASK.md) / [验收记录](T04-wysiwyg-table-context-menu/RESULT.md)
 - **结果与验证**：行列和对齐已移入单元格菜单。742 项前端测试、release 构建、macOS 交互及磁盘对照通过。用户确认触控板双指点按。
-
-### T02-07：表格能力组合验收与文档收尾
-
-- **状态**：已完成
-- **开始日期 / 完成日期**：2026-11-02 / 2026-11-02
-- **TASK / RESULT**：`docs/tasks/T02-wysiwyg-tables/T02-07-integration/`；父模块 `docs/tasks/T02-wysiwyg-tables/RESULT.md`。
-- **结果与验证**：735 项全套、build/release bundle、原生完整清单及磁盘全文核对获 Codex 确认；独立定向组合复跑通过。真实 Caps 拼音、原生 undo/redo、明暗窄窗/八列局部滚动、行列确认/焦点、双标签、保存锁、冲突/缺失/只读和 Preview 同步均通过，证据及边界见 RESULT。T02 父模块验收完成，未提交或更新安装版。

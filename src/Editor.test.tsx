@@ -300,7 +300,7 @@ describe("Editor word wrap reconfiguration", () => {
     return view;
   }
 
-  async function renderEditor(wordWrapEnabled?: boolean) {
+  async function renderEditor(wordWrapEnabled?: boolean, columnRulerVisible?: boolean) {
     const onChange = vi.fn();
     await act(async () => {
       root.render(
@@ -310,6 +310,7 @@ describe("Editor word wrap reconfiguration", () => {
           language="plain-text"
           onChange={onChange}
           wordWrapEnabled={wordWrapEnabled}
+          columnRulerVisible={columnRulerVisible}
         />,
       );
     });
@@ -443,6 +444,29 @@ describe("Editor word wrap reconfiguration", () => {
     expect(ruler).not.toBeNull();
     // jsdom 无布局：度量守卫返回空刻度而不是异常。
     expect(ruler?.querySelector(".column-ruler-tick")).toBeNull();
+  });
+
+  it("hides the ruler without wrapping, remounting, or resetting the selection and horizontal scroll", async () => {
+    await renderEditor(false, true);
+    const view = viewOf(container);
+    await act(async () => {
+      view.dispatch({ selection: { anchor: 1, head: 5 } });
+      view.scrollDOM.scrollLeft = 80;
+    });
+    const selection = view.state.selection;
+    const hidden = await renderEditor(false, false);
+    expect(container.querySelector(".column-ruler")).toBeNull();
+    expect(container.querySelector(".has-column-ruler")).toBeNull();
+    expect(view.contentDOM.classList.contains("cm-lineWrapping")).toBe(false);
+    expect(viewOf(container)).toBe(view);
+    expect(view.state.selection).toBe(selection);
+    expect(view.scrollDOM.scrollLeft).toBe(80);
+    expect(hidden.onChange).not.toHaveBeenCalled();
+
+    await renderEditor(false, true);
+    expect(container.querySelector(".has-column-ruler .column-ruler")).not.toBeNull();
+    expect(viewOf(container)).toBe(view);
+    expect(view.scrollDOM.scrollLeft).toBe(80);
   });
 
   it("aligns column 1 to the actual line insertion point rather than the content box", async () => {

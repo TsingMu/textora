@@ -21,6 +21,7 @@ import {
   previewSaveTarget,
   refreshExternalDocument,
   initializeWordWrapMenu,
+  initializeColumnRulerMenu,
   restoreNextSessionDocument,
   retryExternalReload,
   saveAsAt,
@@ -253,6 +254,14 @@ describe("session restore IPC", () => {
     invokeMock.mockResolvedValue(undefined);
     await initializeWordWrapMenu(false);
     expect(invokeMock).toHaveBeenCalledWith("initialize_word_wrap_menu", {
+      enabled: false,
+    });
+  });
+
+  it("initializes the column ruler menu with a restricted boolean only", async () => {
+    invokeMock.mockResolvedValue(undefined);
+    await initializeColumnRulerMenu(false);
+    expect(invokeMock).toHaveBeenCalledWith("initialize_column_ruler_menu", {
       enabled: false,
     });
   });

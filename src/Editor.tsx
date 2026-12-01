@@ -55,6 +55,7 @@ type EditorProps = {
   onCursorPosition?: (position: CursorPosition | null) => void;
   /** 是否软换行；`false` 时每个逻辑行保持单行并允许横向滚动。只改变显示，不改文档。 */
   wordWrapEnabled?: boolean;
+  columnRulerVisible?: boolean;
 };
 
 export type EditorHandle = {
@@ -565,7 +566,7 @@ export const textoraSyntaxHighlightStyle = HighlightStyle.define([
 ]);
 
 export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
-  { content, disabled = false, language, onChange, onScroll, onCursorPosition, wordWrapEnabled = true },
+  { content, disabled = false, language, onChange, onScroll, onCursorPosition, wordWrapEnabled = true, columnRulerVisible = true },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -583,6 +584,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   const wordWrapCompartmentRef = useRef(new Compartment());
   const languageRef = useRef(language);
   const wordWrapAppliedRef = useRef(wordWrapEnabled);
+  const showColumnRuler = columnRulerVisible && !wordWrapEnabled;
 
   onChangeRef.current = onChange;
   onScrollRef.current = onScroll;
@@ -802,11 +804,11 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     });
   }, [wordWrapEnabled]);
 
-  // 列标尺：只在关闭软换行时测量并显示；水平滚动与容器尺寸变化（窗口缩放、分栏、字体
+  // 列标尺仅在偏好开启且关闭软换行时测量；水平滚动与容器尺寸变化（窗口缩放、分栏、字体
   // 度量）后重新对齐。gutter 固定，`originLeft` 只随布局变化，不随滚动漂移。
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || wordWrapEnabled) {
+    if (!view || !showColumnRuler) {
       return;
     }
     const remeasure = () => {
@@ -828,13 +830,13 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       observer?.disconnect();
       setRulerMetrics(null);
     };
-  }, [wordWrapEnabled]);
+  }, [showColumnRuler]);
 
   return (
     <div
-      className={`editor-with-ruler${wordWrapEnabled ? "" : " has-column-ruler"}`}
+      className={`editor-with-ruler${showColumnRuler ? " has-column-ruler" : ""}`}
     >
-      {!wordWrapEnabled && <ColumnRuler metrics={rulerMetrics} />}
+      {showColumnRuler && <ColumnRuler metrics={rulerMetrics} />}
       <div className="editor-host" ref={hostRef} />
     </div>
   );

@@ -32,6 +32,8 @@ const APP_EXIT_REQUESTED_EVENT: &str = "textora-app-exit-requested";
 const MAIN_WINDOW_LABEL: &str = "main";
 const APP_WORD_WRAP_MENU_ID: &str = "textora-word-wrap";
 const WORD_WRAP_CHANGED_EVENT: &str = "textora-word-wrap-changed";
+const APP_COLUMN_RULER_MENU_ID: &str = "textora-column-ruler";
+const COLUMN_RULER_CHANGED_EVENT: &str = "textora-column-ruler-changed";
 const APP_SYNTAX_SUBMENU_ID: &str = "textora-syntax";
 const APP_SYNTAX_MENU_PREFIX: &str = "textora-syntax-";
 const SYNTAX_MODE_CHANGED_EVENT: &str = "textora-syntax-mode-changed";
@@ -86,14 +88,17 @@ fn syntax_pre_click_checked(entry_checked: &[bool], clicked_index: usize) -> Vec
         .collect()
 }
 
-/// 按 View 子菜单中的固定 id 取出 Word Wrap check item。
-fn word_wrap_menu_item(app_handle: &tauri::AppHandle) -> Option<CheckMenuItem<tauri::Wry>> {
+/// 按 View 子菜单中的固定 id 取出查看选项。
+fn view_toggle_menu_item(
+    app_handle: &tauri::AppHandle,
+    id: &str,
+) -> Option<CheckMenuItem<tauri::Wry>> {
     let menu = app_handle.menu()?;
     let view_submenu = menu.items().ok()?.into_iter().find_map(|kind| match kind {
         MenuItemKind::Submenu(sub) if sub.text().ok().as_deref() == Some("View") => Some(sub),
         _ => None,
     })?;
-    match view_submenu.get(APP_WORD_WRAP_MENU_ID)? {
+    match view_submenu.get(id)? {
         MenuItemKind::Check(item) => Some(item),
         _ => None,
     }
@@ -121,10 +126,10 @@ fn syntax_menu_items(app_handle: &tauri::AppHandle) -> Option<Vec<CheckMenuItem<
     Some(items)
 }
 
-/// 原生 View > Word Wrap 切换事件载荷：携带点击后切换的明确勾选值，前端直接采用。
+/// 原生 View 查看选项事件使用点击后的勾选值。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct WordWrapChanged {
+struct ViewToggleChanged {
     enabled: bool,
 }
 
@@ -151,8 +156,17 @@ fn request_app_exit(app: tauri::AppHandle, guard: tauri::State<'_, ExitGuard>) {
 /// 下次应用启动重新尝试。
 #[tauri::command]
 fn initialize_word_wrap_menu(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    initialize_view_toggle(&app, APP_WORD_WRAP_MENU_ID, enabled)
+}
+
+#[tauri::command]
+fn initialize_column_ruler_menu(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    initialize_view_toggle(&app, APP_COLUMN_RULER_MENU_ID, enabled)
+}
+
+fn initialize_view_toggle(app: &tauri::AppHandle, id: &str, enabled: bool) -> Result<(), String> {
     let item =
-        word_wrap_menu_item(&app).ok_or_else(|| "Word Wrap menu item is unavailable".to_owned())?;
+        view_toggle_menu_item(app, id).ok_or_else(|| format!("Menu item {id} is unavailable"))?;
     item.set_checked(enabled)
         .map_err(|error| error.to_string())?;
     item.set_enabled(true).map_err(|error| error.to_string())?;
@@ -269,6 +283,14 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
         true,
         None::<&str>,
     )?;
+    let column_ruler_item = CheckMenuItem::with_id(
+        app_handle,
+        APP_COLUMN_RULER_MENU_ID,
+        "Show Column Ruler",
+        false,
+        true,
+        None::<&str>,
+    )?;
     // View > Syntax：固定模式清单的受限单选子菜单；初始全部禁用且不勾选，前端注册
     // 监听并武装同步后经 update_syntax_menu 启用并同步唯一勾选项。
     let syntax_check_items = SYNTAX_MODES
@@ -353,6 +375,7 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
                 true,
                 &[
                     &word_wrap_item,
+                    &column_ruler_item,
                     &PredefinedMenuItem::separator(app_handle)?,
                     &syntax_submenu,
                     &PredefinedMenuItem::separator(app_handle)?,
@@ -392,16 +415,21 @@ pub fn run() {
             let id = event.id().as_ref();
             if id == APP_QUIT_MENU_ID {
                 emit_app_exit_requested(app_handle);
-            } else if id == APP_WORD_WRAP_MENU_ID {
+            } else if matches!(id, APP_WORD_WRAP_MENU_ID | APP_COLUMN_RULER_MENU_ID) {
                 // macOS check item 点击时已先切换自身勾选；读取切换后的值单向通知前端。
-                let Some(item) = word_wrap_menu_item(app_handle) else {
+                let Some(item) = view_toggle_menu_item(app_handle, id) else {
                     return;
                 };
                 let Ok(enabled) = item.is_checked() else {
                     return;
                 };
+                let changed_event = if id == APP_WORD_WRAP_MENU_ID {
+                    WORD_WRAP_CHANGED_EVENT
+                } else {
+                    COLUMN_RULER_CHANGED_EVENT
+                };
                 if app_handle
-                    .emit(WORD_WRAP_CHANGED_EVENT, WordWrapChanged { enabled })
+                    .emit(changed_event, ViewToggleChanged { enabled })
                     .is_err()
                 {
                     // 事件发送失败：恢复点击前勾选，前端状态保持不变。
@@ -469,6 +497,7 @@ pub fn run() {
             ipc::close_document,
             request_app_exit,
             initialize_word_wrap_menu,
+            initialize_column_ruler_menu,
             update_syntax_menu
         ])
         .build(tauri::generate_context!())
