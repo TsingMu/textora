@@ -1027,7 +1027,6 @@ textarea {
   gap: 14px;
 }
 
-.column-sequence-button,
 .format-fence-button,
 .preview-toggle {
   padding: 4px 12px;
@@ -1040,13 +1039,11 @@ textarea {
   transition: border-color 0.12s ease;
 }
 
-.column-sequence-button:hover:not(:disabled),
 .format-fence-button:hover:not(:disabled),
 .preview-toggle:hover:not(:disabled) {
   border-color: var(--accent);
 }
 
-.column-sequence-button:disabled,
 .format-fence-button:disabled,
 .preview-toggle:disabled {
   opacity: 0.5;
@@ -1056,10 +1053,6 @@ textarea {
 .preview-toggle.is-active {
   border-color: rgba(185, 87, 50, 0.45);
   background: #f8e8df;
-  color: var(--accent);
-}
-
-.column-sequence-button {
   color: var(--accent);
 }
 
@@ -1415,7 +1408,6 @@ textarea {
     color: #cfc6b8;
   }
 
-  .column-sequence-button,
   .format-fence-button,
   .preview-toggle {
     border-color: #5a5046;
@@ -1424,24 +1416,18 @@ textarea {
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.025);
   }
 
-  .column-sequence-button:hover:not(:disabled),
   .format-fence-button:hover:not(:disabled),
   .preview-toggle:hover:not(:disabled) {
     border-color: #d98a65;
     background: #3a3029;
   }
 
-  .column-sequence-button:disabled,
   .format-fence-button:disabled,
   .preview-toggle:disabled {
     opacity: 1;
     border-color: #3a352f;
     background: #25221f;
     color: #6f675e;
-  }
-
-  .column-sequence-button:not(:disabled) {
-    color: #ffad7a;
   }
 
   .cm-editor {

@@ -21,7 +21,7 @@ import {
   updateDocumentContent,
   type DocumentSession,
 } from "./documentSession";
-import { Editor, type EditorHandle } from "./Editor";
+import { Editor, type ColumnSequenceTarget, type EditorHandle } from "./Editor";
 import type { FenceFormatFailure } from "./fenceFormatting";
 import { MarkdownWysiwygEditor } from "./MarkdownWysiwygEditor";
 import {
@@ -376,6 +376,7 @@ function App() {
     saveAvailable: boolean;
     saveAsAvailable: boolean;
     viewLanguage: "markdown" | "mermaid" | null;
+    columnSequenceTarget: ColumnSequenceTarget | null;
   } | null>(null);
   const sessionRef = useRef(session);
   const tabSessionRef = useRef(tabSession);
@@ -389,6 +390,7 @@ function App() {
   const closeConfirmPendingRef = useRef(false);
   const closeIntentRef = useRef<CloseIntent | null>(null);
   const editorRef = useRef<EditorHandle>(null);
+  const [columnSequenceTarget, setColumnSequenceTarget] = useState<ColumnSequenceTarget | null>(null);
   // 格式化异步等待期间保持 true：防止重复触发；派发前校验闭包读取其快照判断锁定状态。
   const formatInFlightRef = useRef(false);
   const editorLockedRef = useRef(false);
@@ -2008,10 +2010,6 @@ function App() {
     }
   }
 
-  function handleColumnSequenceClick() {
-    editorRef.current?.fillColumnBlockSequence();
-  }
-
   // 源码→预览同步滚动：仅在 Markdown Preview 分栏可见时，按块映射把预览容器对应块滚到顶部。
   // 通过 rAF 合并连续滚动事件；程序滚动预览时打标记，供后续预览→源码方向抑制反向循环。
   function handleEditorScroll(topLine: number | null) {
@@ -2450,6 +2448,10 @@ function App() {
               !isBusy(document)
             ) {
               void openSaveAsPanel(context.tabId);
+            } else if (payload.command === "fill-column-sequence") {
+              if (context.columnSequenceTarget !== null && !document.readOnly) {
+                editorRef.current?.fillColumnBlockSequence(context.columnSequenceTarget);
+              }
             } else if (payload.command === "preview") {
               if (context.viewLanguage === "markdown") {
                 handleMarkdownPreviewToggle(context.tabId, context.documentId);
@@ -2502,6 +2504,12 @@ function App() {
       : markdownPreviewOpen && !markdownWysiwygOpen
   );
   const menuWysiwygChecked = menuWysiwygAvailable && markdownWysiwygOpen;
+  const columnSequenceScope = JSON.stringify([menuTabId, menuDocumentId]);
+  const menuColumnSequenceTarget =
+    !busy && !session.readOnly && !menuWysiwygChecked &&
+    columnSequenceTarget?.scope === columnSequenceScope
+      ? columnSequenceTarget
+      : null;
   useLayoutEffect(() => {
     if (!editorMenuArmed) return;
     const revision = ++editorMenuRevision;
@@ -2514,8 +2522,9 @@ function App() {
           saveAvailable: canSave,
           saveAsAvailable: canSaveAs,
           viewLanguage: menuViewLanguage,
+          columnSequenceTarget: menuColumnSequenceTarget,
         };
-    void syncEditorMenu(revision, !busy, canSave, canSaveAs, {
+    void syncEditorMenu(revision, !busy, canSave, canSaveAs, menuColumnSequenceTarget !== null, {
       previewAvailable: menuPreviewAvailable,
       wysiwygAvailable: menuWysiwygAvailable,
       previewChecked: menuPreviewChecked,
@@ -2536,6 +2545,7 @@ function App() {
     menuWysiwygAvailable,
     menuPreviewChecked,
     menuWysiwygChecked,
+    menuColumnSequenceTarget,
   ]);
 
   // 恢复和现有模态结束后串行消费系统文件队列。revision 只表示“可能有新请求”；一次
@@ -2771,16 +2781,6 @@ function App() {
             </span>
             <span>Textora</span>
           </div>
-          <button
-            type="button"
-            className="column-sequence-button"
-            onClick={handleColumnSequenceClick}
-            disabled={!canEdit}
-            aria-label="Fill selected column block with a decimal sequence"
-            title="Fill column sequence (⌥⌘N)"
-          >
-            Sequence
-          </button>
           {activeLanguage === "markdown" && (
             <>
               <select className="preview-toggle markdown-export-select" value="" disabled={busy}
@@ -2909,6 +2909,8 @@ function App() {
                 }}
                 onScroll={handleEditorScroll}
                 onCursorPosition={setCursorPosition}
+                columnSequenceScope={columnSequenceScope}
+                onColumnSequenceTarget={setColumnSequenceTarget}
                 wordWrapEnabled={wordWrapEnabled}
                 columnRulerVisible={columnRulerVisible}
               />

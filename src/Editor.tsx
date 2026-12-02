@@ -19,7 +19,7 @@ import {
   type ViewUpdate,
   ViewPlugin,
 } from "@codemirror/view";
-import { defaultKeymap, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { acceptCompletion, closeCompletion } from "@codemirror/autocomplete";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -44,11 +44,18 @@ import {
 import { markdownFenceLanguageCompletion } from "./markdownFenceLanguageCompletion";
 import { markdownOrderedListDeletion } from "./markdownOrderedList";
 
+export type ColumnSequenceTarget = {
+  scope: string;
+  token: symbol;
+};
+
 type EditorProps = {
   content: string;
   disabled?: boolean;
   language: LanguageMode;
   onChange: (content: string) => void;
+  columnSequenceScope?: string;
+  onColumnSequenceTarget?: (target: ColumnSequenceTarget | null) => void;
   /** 源码区主动滚动时回调当前顶部可见源码行（0-based）；无法确定时为 `null`。 */
   onScroll?: (topLine: number | null) => void;
   /** 主选择 head 的 1-based 行列快照；挂载与选择/文档变化时通知，同值去重，卸载时为 `null`。 */
@@ -59,7 +66,7 @@ type EditorProps = {
 };
 
 export type EditorHandle = {
-  fillColumnBlockSequence: () => boolean;
+  fillColumnBlockSequence: (target: ColumnSequenceTarget) => boolean;
   /**
    * 格式化光标处 fenced code block。`canApply` 在异步格式化完成、事务提交前校验调用方上下文；
    * 编辑器视图在等待期间被卸载或重挂（如进入 WYSIWYG）时同样中止，返回 `changed-during-format`。
@@ -240,10 +247,12 @@ export function columnBlockSequenceSpec(
     ),
     scrollIntoView: true,
     userEvent: "input.sequence",
+    annotations: isolateHistory.of("full"),
   };
 }
 
 export const columnBlockSequenceCommand: Command = (view) => {
+  if (view.state.readOnly) return false;
   const spec = columnBlockSequenceSpec(view.state);
   if (spec === null) {
     return false;
@@ -434,7 +443,6 @@ export const columnBlockSelectionExtensions: Extension = [
     keymap.of([
       { key: "Backspace", run: columnBlockDeleteCommand("backward") },
       { key: "Delete", run: columnBlockDeleteCommand("forward") },
-      { key: "Mod-Alt-n", run: columnBlockSequenceCommand },
     ]),
   ),
 ];
@@ -566,13 +574,20 @@ export const textoraSyntaxHighlightStyle = HighlightStyle.define([
 ]);
 
 export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
-  { content, disabled = false, language, onChange, onScroll, onCursorPosition, wordWrapEnabled = true, columnRulerVisible = true },
+  {
+    content, disabled = false, language, onChange, onScroll, onCursorPosition,
+    columnSequenceScope, onColumnSequenceTarget,
+    wordWrapEnabled = true, columnRulerVisible = true,
+  },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
   const onChangeRef = useRef(onChange);
   const onScrollRef = useRef(onScroll);
   const onCursorPositionRef = useRef(onCursorPosition);
+  const onColumnSequenceTargetRef = useRef(onColumnSequenceTarget);
+  const appliedSequenceScopeRef = useRef(columnSequenceScope);
+  const sequenceTargetRef = useRef<ColumnSequenceTarget | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const isSyncingContentRef = useRef(false);
   const lastPositionKeyRef = useRef<string | null>(null);
@@ -589,6 +604,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   onChangeRef.current = onChange;
   onScrollRef.current = onScroll;
   onCursorPositionRef.current = onCursorPosition;
+  onColumnSequenceTargetRef.current = onColumnSequenceTarget;
   languageRef.current = language;
 
   // 状态栏行列快照：只从当前编辑器状态派生；同值不重复通知，避免无关更新触发 React 状态写入。
@@ -609,13 +625,26 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     onCursorPositionRef.current?.(position);
   }
 
+  function reportColumnSequenceTarget(state: EditorState | null) {
+    const scope = appliedSequenceScopeRef.current;
+    const target =
+      scope !== undefined && state !== null && !state.readOnly && state.selection.ranges.length >= 2
+        ? { scope, token: Symbol() }
+        : null;
+    if (sequenceTargetRef.current === null && target === null) return;
+    sequenceTargetRef.current = target;
+    onColumnSequenceTargetRef.current?.(target);
+  }
+
   useImperativeHandle(ref, () => ({
-    fillColumnBlockSequence() {
+    fillColumnBlockSequence(target) {
       const view = viewRef.current;
-      if (view === null) {
+      if (view === null || sequenceTargetRef.current?.token !== target.token) {
         return false;
       }
-      return columnBlockSequenceCommand(view);
+      const applied = columnBlockSequenceCommand(view);
+      if (applied) view.focus();
+      return applied;
     },
     formatFence(canApply?: () => boolean) {
       const view = viewRef.current;
@@ -672,6 +701,13 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
           spellcheck: "false",
         }),
         EditorView.updateListener.of((update) => {
+          if (
+            update.docChanged ||
+            !update.startState.selection.eq(update.state.selection) ||
+            update.startState.readOnly !== update.state.readOnly
+          ) {
+            reportColumnSequenceTarget(update.state);
+          }
           if (update.docChanged && !isSyncingContentRef.current) {
             onChangeRef.current(update.state.doc.toString());
           }
@@ -712,6 +748,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     viewRef.current = view;
     // 挂载即报告初始位置，供状态栏直接显示当前选择。
     reportCursorPosition(view.state);
+    reportColumnSequenceTarget(view.state);
 
     // 源码区主动滚动时计算顶部可见源码行（0-based）并回调；节流交给调用方（App 的 rAF）。
     const handleScroll = () => {
@@ -730,6 +767,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     return () => {
       view.scrollDOM.removeEventListener("scroll", handleScroll);
       viewRef.current = null;
+      reportColumnSequenceTarget(null);
       view.destroy();
       // 卸载时清除调用方持有的陈旧位置（如进入 WYSIWYG）。
       lastPositionKeyRef.current = null;
@@ -756,24 +794,28 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
 
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || view.state.doc.toString() === content) {
-      return;
-    }
+    if (!view) return;
+
+    const scopeChanged = appliedSequenceScopeRef.current !== columnSequenceScope;
+    appliedSequenceScopeRef.current = columnSequenceScope;
+    // 活动文档变化时清除从上一标签继承的多选区，即使两个文档的源码相同。
+    const selection = scopeChanged && view.state.selection.ranges.length > 1
+      ? EditorSelection.create([view.state.selection.main])
+      : undefined;
+    const contentChanged = view.state.doc.toString() !== content;
+    if (!contentChanged && selection === undefined) return;
 
     isSyncingContentRef.current = true;
     try {
       view.dispatch({
-        changes: {
-          from: 0,
-          to: view.state.doc.length,
-          insert: content,
-        },
+        changes: contentChanged ? { from: 0, to: view.state.doc.length, insert: content } : undefined,
+        selection: selection !== undefined && contentChanged ? EditorSelection.cursor(0) : selection,
       });
-      view.focus();
+      if (contentChanged) view.focus();
     } finally {
       isSyncingContentRef.current = false;
     }
-  }, [content]);
+  }, [content, columnSequenceScope]);
 
   // 语言扩展随活动标签的 LanguageMode 重配置；普通文本/加载失败时不挂任何语言扩展。
   // Markdown 额外挂 opening fence 语言候选 completion 与 Tab 确认键。

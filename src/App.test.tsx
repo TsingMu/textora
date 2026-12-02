@@ -3,6 +3,7 @@
 import { act } from "react";
 import * as wysiwygEditorModule from "./MarkdownWysiwygEditor";
 import { createRoot } from "react-dom/client";
+import { undo } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -57,6 +58,7 @@ const tauriEventMock = vi.hoisted(() => ({
     openAvailable: false,
     saveAvailable: false,
     saveAsAvailable: false,
+    fillColumnSequenceAvailable: false,
     viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
   },
   unlisten: vi.fn(),
@@ -358,6 +360,11 @@ function dispatchSaveAsMenu(revision = tauriEventMock.editorMenu.revision) {
   tauriEventMock.editorMenuHandler?.({ command: "save-as", revision });
 }
 
+function dispatchColumnSequenceMenu(revision = tauriEventMock.editorMenu.revision) {
+  expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
+  tauriEventMock.editorMenuHandler?.({ command: "fill-column-sequence", revision });
+}
+
 function dispatchPreviewMenu(revision = tauriEventMock.editorMenu.revision) {
   expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
   tauriEventMock.editorMenuHandler?.({ command: "preview", revision });
@@ -401,6 +408,7 @@ function resetTauriWindowMock() {
     openAvailable: false,
     saveAvailable: false,
     saveAsAvailable: false,
+    fillColumnSequenceAvailable: false,
     viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
   };
   tauriEventMock.unlisten.mockReset();
@@ -4974,6 +4982,131 @@ const answer = 42;
   });
 });
 
+describe("App native column sequence menu", () => {
+  const source = "xx-item\nxx-item\nxx-item";
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  beforeEach(() => {
+    (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    resetTauriWindowMock();
+    invokeMock.mockReset();
+    setupInvoke();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  function activeEditor() {
+    return EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+  }
+
+  async function selectColumn(offset = 0) {
+    const view = activeEditor();
+    await act(async () => {
+      view.dispatch({
+        selection: EditorSelection.create([0, 8, 16].map((start) =>
+          EditorSelection.range(start + offset, start + offset + 2),
+        )),
+      });
+    });
+  }
+
+  function mockSource(readOnly: boolean) {
+    const fallback = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      if (command === "select_and_open_document") return {
+        id: "sequence-document", path: "/tmp/sequence.md", displayName: "sequence.md",
+        byteCount: source.length, encoding: { utf8: { bom: false } }, lineEnding: "lf",
+        fingerprint: { sizeBytes: source.length, sha256: "sequence" }, readOnly,
+      };
+      if (command === "read_document_content") return new TextEncoder().encode(source).buffer;
+      return (fallback as (command: string, ...args: unknown[]) => unknown)(command, ...args);
+    });
+  }
+
+  it("rejects a changed selection and duplicate commands, and undoes one fill", async () => {
+    mockSource(false);
+    await act(async () => root.render(<App />));
+    await act(async () => dispatchOpenMenu());
+    expect(container.querySelector(".column-sequence-button")).toBeNull();
+    expect(tauriEventMock.editorMenu.fillColumnSequenceAvailable).toBe(false);
+    await act(async () => {
+      activeEditor().dispatch({ changes: { from: source.length, insert: "!" }, userEvent: "input.type" });
+    });
+    await selectColumn(1);
+    expect(tauriEventMock.editorMenu.fillColumnSequenceAvailable).toBe(true);
+    const staleSelection = tauriEventMock.editorMenu.revision;
+    await selectColumn();
+    expect(tauriEventMock.editorMenu.revision).toBeGreaterThan(staleSelection);
+    await act(async () => dispatchColumnSequenceMenu(staleSelection));
+    expect(activeEditor().state.doc.toString()).toBe(source + "!");
+
+    const revision = tauriEventMock.editorMenu.revision;
+    await act(async () => {
+      dispatchColumnSequenceMenu(revision);
+      dispatchColumnSequenceMenu(revision);
+    });
+    expect(activeEditor().state.doc.toString()).toBe("1-item\n2-item\n3-item!");
+    await act(async () => { expect(undo(activeEditor())).toBe(true); });
+    expect(activeEditor().state.doc.toString()).toBe(source + "!");
+  });
+
+  it("invalidates old events after switching tabs, locking the editor, or entering WYSIWYG", async () => {
+    mockSource(false);
+    await act(async () => root.render(<App />));
+    await act(async () => dispatchOpenMenu());
+    await selectColumn();
+    expect(tauriEventMock.editorMenu.fillColumnSequenceAvailable).toBe(true);
+    const sourceRevision = tauriEventMock.editorMenu.revision;
+    await act(async () => container.querySelector<HTMLButtonElement>(".new-tab-button")?.click());
+    expect(tauriEventMock.editorMenu.fillColumnSequenceAvailable).toBe(false);
+    await act(async () => dispatchColumnSequenceMenu(sourceRevision));
+    expect(activeEditor().state.doc.toString()).toBe("");
+    const savedTab = Array.from(container.querySelectorAll<HTMLButtonElement>(".document-tab-select"))
+      .find((button) => button.textContent?.includes("sequence.md"));
+    await act(async () => savedTab?.click());
+    expect(activeEditor().state.doc.toString()).toBe(source);
+
+    await selectColumn();
+    const beforeLock = tauriEventMock.editorMenu.revision;
+    await act(async () => dispatchSaveAsMenu());
+    expect(tauriEventMock.editorMenu.fillColumnSequenceAvailable).toBe(false);
+    await act(async () => {
+      dispatchColumnSequenceMenu(beforeLock);
+      dispatchColumnSequenceMenu();
+    });
+    expect(activeEditor().state.doc.toString()).toBe(source);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+
+    await selectColumn();
+    const beforeWysiwyg = tauriEventMock.editorMenu.revision;
+    await act(async () => dispatchWysiwygMenu());
+    expect(tauriEventMock.editorMenu.fillColumnSequenceAvailable).toBe(false);
+    await act(async () => dispatchColumnSequenceMenu(beforeWysiwyg));
+    await act(async () => dispatchWysiwygMenu());
+    expect(activeEditor().state.doc.toString()).toBe(source);
+  });
+
+  it("rejects sequence commands for a read-only document", async () => {
+    mockSource(true);
+    await act(async () => root.render(<App />));
+    await act(async () => dispatchOpenMenu());
+    expect(container.querySelector(".readonly-badge")).not.toBeNull();
+    await selectColumn();
+    expect(tauriEventMock.editorMenu.fillColumnSequenceAvailable).toBe(false);
+    await act(async () => dispatchColumnSequenceMenu());
+    expect(activeEditor().state.doc.toString()).toBe(source);
+  });
+});
+
 describe("App Mermaid preview", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
@@ -6972,9 +7105,7 @@ describe("App Format", () => {
     // 光标默认在行首（opening fence 行），文档不变。
     expect(container.querySelector(".cm-content")?.textContent ?? "").toContain("```json");
     // 提示是非阻塞的：其它编辑入口仍可用。
-    expect(
-      container.querySelector<HTMLButtonElement>(".column-sequence-button")?.disabled,
-    ).toBe(false);
+    expect(container.querySelector(".cm-content")?.getAttribute("contenteditable")).toBe("true");
 
     await act(async () => {
       notice?.querySelector<HTMLButtonElement>(".notice-dismiss")?.click();
@@ -7806,10 +7937,7 @@ describe("App session restore", () => {
     const notice = container.querySelector(".notice-session");
     expect(notice?.textContent).toContain("could not be fully restored");
     expect(notice?.textContent).toContain("stay on the restore list");
-    expect(
-      container.querySelector<HTMLButtonElement>(".column-sequence-button")
-        ?.disabled,
-    ).toBe(false);
+    expect(container.querySelector(".cm-content")?.getAttribute("contenteditable")).toBe("true");
     expect(notice?.querySelector<HTMLButtonElement>(".notice-action")?.textContent).toBe(
       "Retry",
     );
@@ -8227,10 +8355,7 @@ describe("App session restore", () => {
     expect(restoreNotice?.textContent).toContain("gone.md");
     expect(manifestNotice?.textContent).toContain("could not be saved");
     // 两个提示都保持非模态：编辑入口不受影响。
-    expect(
-      container.querySelector<HTMLButtonElement>(".column-sequence-button")
-        ?.disabled,
-    ).toBe(false);
+    expect(container.querySelector(".cm-content")?.getAttribute("contenteditable")).toBe("true");
 
     // 各自独立关闭。
     await act(async () => {
@@ -8359,10 +8484,7 @@ describe("App session restore", () => {
     const notice = container.querySelector(".notice-session");
     expect(notice?.textContent).toContain("could not be saved");
     // 非模态：编辑入口不受影响。
-    expect(
-      container.querySelector<HTMLButtonElement>(".column-sequence-button")
-        ?.disabled,
-    ).toBe(false);
+    expect(container.querySelector(".cm-content")?.getAttribute("contenteditable")).toBe("true");
     await act(async () => {
       notice?.querySelector<HTMLButtonElement>(".notice-dismiss")?.click();
     });

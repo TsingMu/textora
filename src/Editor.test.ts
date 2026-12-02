@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { basicSetup } from "codemirror";
-import { Compartment, EditorSelection, EditorState, Prec, type Extension } from "@codemirror/state";
+import { Compartment, EditorSelection, EditorState, Prec, Transaction, type Extension } from "@codemirror/state";
 import { defaultKeymap, history, historyKeymap, undo } from "@codemirror/commands";
 import { forceParsing } from "@codemirror/language";
 import { markdown } from "@codemirror/lang-markdown";
@@ -285,6 +285,36 @@ describe("column block selection editor extensions", () => {
     } finally {
       view.destroy();
       host.remove();
+    }
+  });
+
+  it("undoes immediate typing and column sequence fill separately", () => {
+    const original = "xx-item\nxx-item";
+    const numbered = "1-item\n2-item";
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: original,
+        selection: EditorSelection.create([
+          EditorSelection.range(0, 2),
+          EditorSelection.range(8, 10),
+        ]),
+        extensions: [history(), columnBlockSelectionExtensions],
+      }),
+    });
+
+    try {
+      expect(columnBlockSequenceCommand(view)).toBe(true);
+      expect(view.state.doc.toString()).toBe(numbered);
+      view.dispatch(view.state.replaceSelection("!"), {
+        annotations: Transaction.userEvent.of("input.type"),
+      });
+      expect(view.state.doc.toString()).toBe("1!-item\n2!-item");
+      expect(undo(view)).toBe(true);
+      expect(view.state.doc.toString()).toBe(numbered);
+      expect(undo(view)).toBe(true);
+      expect(view.state.doc.toString()).toBe(original);
+    } finally {
+      view.destroy();
     }
   });
 });

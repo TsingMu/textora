@@ -31,19 +31,22 @@ const APP_QUIT_MENU_ID: &str = "textora-app-quit";
 const APP_EXIT_REQUESTED_EVENT: &str = "textora-app-exit-requested";
 const MAIN_WINDOW_LABEL: &str = "main";
 const FILE_MENU_ID: &str = "textora-file";
+const EDIT_MENU_ID: &str = "textora-edit";
+const APP_FILL_COLUMN_SEQUENCE_MENU_ID: &str = "textora-fill-column-sequence";
 const APP_OPEN_MENU_ID: &str = "textora-open";
 const APP_SAVE_MENU_ID: &str = "textora-save";
 const APP_SAVE_AS_MENU_ID: &str = "textora-save-as";
 const EDITOR_MENU_COMMAND_EVENT: &str = "textora-editor-menu-command";
 const APP_PREVIEW_MENU_ID: &str = "textora-preview";
 const APP_WYSIWYG_MENU_ID: &str = "textora-wysiwyg";
-/// 参与前端投影的原生菜单项及其固定命令：File 的普通项与 View 的两个模式勾选项。
-const EDITOR_MENU_COMMANDS: [(&str, &str); 5] = [
+/// 参与前端投影的原生菜单项及其固定命令。
+const EDITOR_MENU_COMMANDS: [(&str, &str); 6] = [
     (APP_OPEN_MENU_ID, "open"),
     (APP_SAVE_MENU_ID, "save"),
     (APP_SAVE_AS_MENU_ID, "save-as"),
     (APP_PREVIEW_MENU_ID, "preview"),
     (APP_WYSIWYG_MENU_ID, "wysiwyg"),
+    (APP_FILL_COLUMN_SEQUENCE_MENU_ID, "fill-column-sequence"),
 ];
 const APP_WORD_WRAP_MENU_ID: &str = "textora-word-wrap";
 const WORD_WRAP_CHANGED_EVENT: &str = "textora-word-wrap-changed";
@@ -205,13 +208,14 @@ struct EditorViewMode {
     wysiwyg_checked: bool,
 }
 
-/// 前端同步的三项可用性、View 模式勾选与版本，作为一个投影原子应用。
+/// 前端同步的可用性、View 模式勾选与版本，作为一个投影应用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EditorMenuProjection {
     revision: u64,
     open: bool,
     save: bool,
     save_as: bool,
+    fill_column_sequence: bool,
     view_mode: EditorViewMode,
 }
 
@@ -246,10 +250,15 @@ fn set_editor_menu_enabled(
     app: &tauri::AppHandle,
     projection: EditorMenuProjection,
 ) -> Result<(), String> {
-    let open = file_menu_item(app, APP_OPEN_MENU_ID).ok_or("Open menu item is unavailable")?;
-    let save = file_menu_item(app, APP_SAVE_MENU_ID).ok_or("Save menu item is unavailable")?;
-    let save_as =
-        file_menu_item(app, APP_SAVE_AS_MENU_ID).ok_or("Save As menu item is unavailable")?;
+    let open = standard_editor_menu_item(app, FILE_MENU_ID, APP_OPEN_MENU_ID)
+        .ok_or("Open menu item is unavailable")?;
+    let save = standard_editor_menu_item(app, FILE_MENU_ID, APP_SAVE_MENU_ID)
+        .ok_or("Save menu item is unavailable")?;
+    let save_as = standard_editor_menu_item(app, FILE_MENU_ID, APP_SAVE_AS_MENU_ID)
+        .ok_or("Save As menu item is unavailable")?;
+    let fill_column_sequence =
+        standard_editor_menu_item(app, EDIT_MENU_ID, APP_FILL_COLUMN_SEQUENCE_MENU_ID)
+            .ok_or("Fill Column Sequence menu item is unavailable")?;
     let preview = view_toggle_menu_item(app, APP_PREVIEW_MENU_ID)
         .ok_or("Preview menu item is unavailable")?;
     let wysiwyg = view_toggle_menu_item(app, APP_WYSIWYG_MENU_ID)
@@ -260,6 +269,9 @@ fn set_editor_menu_enabled(
         .map_err(|error| error.to_string())?;
     save_as
         .set_enabled(projection.save_as)
+        .map_err(|error| error.to_string())?;
+    fill_column_sequence
+        .set_enabled(projection.fill_column_sequence)
         .map_err(|error| error.to_string())?;
     preview
         .set_checked(projection.view_mode.preview_checked)
@@ -276,18 +288,25 @@ fn set_editor_menu_enabled(
     Ok(())
 }
 
-/// 按固定 id 取出参与投影的原生菜单项：File 子菜单的普通项或 View 子菜单的勾选项。
+/// 按固定 id 取出 File、Edit 的普通项或 View 的勾选项。
 fn editor_menu_item(app: &tauri::AppHandle, id: &str) -> Option<MenuItemKind<tauri::Wry>> {
-    file_menu_item(app, id)
+    if id == APP_FILL_COLUMN_SEQUENCE_MENU_ID {
+        return standard_editor_menu_item(app, EDIT_MENU_ID, id).map(MenuItemKind::MenuItem);
+    }
+    standard_editor_menu_item(app, FILE_MENU_ID, id)
         .map(MenuItemKind::MenuItem)
         .or_else(|| view_toggle_menu_item(app, id).map(MenuItemKind::Check))
 }
 
-fn file_menu_item(app: &tauri::AppHandle, id: &str) -> Option<MenuItem<tauri::Wry>> {
-    let MenuItemKind::Submenu(file) = app.menu()?.get(FILE_MENU_ID)? else {
+fn standard_editor_menu_item(
+    app: &tauri::AppHandle,
+    submenu_id: &str,
+    id: &str,
+) -> Option<MenuItem<tauri::Wry>> {
+    let MenuItemKind::Submenu(submenu) = app.menu()?.get(submenu_id)? else {
         return None;
     };
-    match file.get(id)? {
+    match submenu.get(id)? {
         MenuItemKind::MenuItem(item) => Some(item),
         _ => None,
     }
@@ -304,6 +323,7 @@ fn sync_editor_menu(
     open_available: bool,
     save_available: bool,
     save_as_available: bool,
+    fill_column_sequence_available: bool,
     view_mode: EditorViewMode,
 ) {
     let projection = EditorMenuProjection {
@@ -311,6 +331,7 @@ fn sync_editor_menu(
         open: open_available,
         save: save_available,
         save_as: save_as_available,
+        fill_column_sequence: fill_column_sequence_available,
         view_mode,
     };
     let generation = app
@@ -528,6 +549,13 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
     )?;
     // View > Preview / WYSIWYG：初始禁用且不勾选；勾选只跟随前端投影，不随 AppKit 点击
     // 切换（on_menu_event 会先恢复为最后成功应用的投影）。
+    let fill_column_sequence_item = MenuItem::with_id(
+        app_handle,
+        APP_FILL_COLUMN_SEQUENCE_MENU_ID,
+        "Fill Column Sequence",
+        false,
+        Some("CmdOrCtrl+Alt+N"),
+    )?;
     let preview_item = CheckMenuItem::with_id(
         app_handle,
         APP_PREVIEW_MENU_ID,
@@ -615,8 +643,9 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
                     &PredefinedMenuItem::close_window(app_handle, None)?,
                 ],
             )?,
-            &Submenu::with_items(
+            &Submenu::with_id_and_items(
                 app_handle,
+                EDIT_MENU_ID,
                 "Edit",
                 true,
                 &[
@@ -627,6 +656,8 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
                     &PredefinedMenuItem::copy(app_handle, None)?,
                     &PredefinedMenuItem::paste(app_handle, None)?,
                     &PredefinedMenuItem::select_all(app_handle, None)?,
+                    &PredefinedMenuItem::separator(app_handle)?,
+                    &fill_column_sequence_item,
                 ],
             )?,
             &Submenu::with_items(
@@ -901,6 +932,7 @@ mod tests {
             open: true,
             save: true,
             save_as: true,
+            fill_column_sequence: false,
             view_mode: EditorViewMode {
                 preview_available: false,
                 wysiwyg_available: false,
@@ -931,7 +963,7 @@ mod tests {
         let clicked = revision.clone();
         sender
             .send(Box::new(move || {
-                for command in ["save", "save-as"] {
+                for command in ["save", "save-as", "fill-column-sequence"] {
                     assert_eq!(clicked.command(command).unwrap().revision, 1);
                 }
             }))
@@ -1105,7 +1137,7 @@ mod tests {
             assert!(ids.insert(id), "duplicate menu id {id:?}");
             assert!(commands.insert(command), "duplicate command {command:?}");
         }
-        assert_eq!(EDITOR_MENU_COMMANDS.len(), 5);
+        assert_eq!(EDITOR_MENU_COMMANDS.len(), 6);
         for id in [APP_PREVIEW_MENU_ID, APP_WYSIWYG_MENU_ID] {
             assert!(!id.starts_with(APP_SYNTAX_MENU_PREFIX));
             assert!(!matches!(
@@ -1119,6 +1151,10 @@ mod tests {
                 .find(|(_, command)| *command == target)
                 .map(|(id, _)| *id)
         };
+        assert_eq!(
+            command_of("fill-column-sequence"),
+            Some(APP_FILL_COLUMN_SEQUENCE_MENU_ID)
+        );
         assert_eq!(command_of("preview"), Some(APP_PREVIEW_MENU_ID));
         assert_eq!(command_of("wysiwyg"), Some(APP_WYSIWYG_MENU_ID));
     }
