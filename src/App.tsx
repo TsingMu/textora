@@ -146,20 +146,23 @@ function canSaveDocument(document: DocumentSession): boolean {
   );
 }
 
-/// 原生 View 模式命令实际更新前复核目标：仍是活动标签、同一文档，且有效语言为 Markdown。
-function markdownViewTarget(
+/// 原生 View 模式命令实际更新前复核目标：仍是活动标签、同一文档，且有效语言未变。
+function previewModeTarget(
   state: TabSessionState,
   tabId: string,
   documentId: string,
+  language: "markdown" | "mermaid",
 ): DocumentTab | undefined {
   if (state.activeTabId !== tabId) return undefined;
   const tab = state.tabs.find((item) => item.tabId === tabId);
-  if (tab === undefined || tab.document.id !== documentId) return undefined;
+  if (tab === undefined || tab.document.id !== documentId || isBusy(tab.document)) {
+    return undefined;
+  }
   return effectiveDocumentLanguage(
     tab.document.path,
     tab.document.displayName,
     tab.syntaxMode,
-  ) === "markdown"
+  ) === language
     ? tab
     : undefined;
 }
@@ -372,7 +375,7 @@ function App() {
     documentId: string;
     saveAvailable: boolean;
     saveAsAvailable: boolean;
-    viewModeAvailable: boolean;
+    viewLanguage: "markdown" | "mermaid" | null;
   } | null>(null);
   const sessionRef = useRef(session);
   const tabSessionRef = useRef(tabSession);
@@ -2178,7 +2181,7 @@ function App() {
 
   function handleMarkdownPreviewToggle(tabId: string, documentId: string) {
     updateTabSession((current) => {
-      const tab = markdownViewTarget(current, tabId, documentId);
+      const tab = previewModeTarget(current, tabId, documentId, "markdown");
       if (tab === undefined) return current;
       return setMarkdownPreviewOpen(current, tab.tabId, !tab.markdownPreviewOpen);
     });
@@ -2188,15 +2191,15 @@ function App() {
     // 进入/退出 WYSIWYG 时光标上下文变化，清除可能残留的 Format 提示。
     setFormatNotice(null);
     updateTabSession((current) => {
-      const tab = markdownViewTarget(current, tabId, documentId);
+      const tab = previewModeTarget(current, tabId, documentId, "markdown");
       if (tab === undefined) return current;
       return setMarkdownWysiwygOpen(current, tab.tabId, !tab.markdownWysiwygOpen);
     });
   }
 
-  function handleMermaidPreviewToggle() {
+  function handleMermaidPreviewToggle(tabId: string, documentId: string) {
     updateTabSession((current) => {
-      const tab = current.tabs.find((item) => item.tabId === current.activeTabId);
+      const tab = previewModeTarget(current, tabId, documentId, "mermaid");
       if (tab === undefined) return current;
       return setMermaidPreviewOpen(current, tab.tabId, !tab.mermaidPreviewOpen);
     });
@@ -2447,14 +2450,15 @@ function App() {
               !isBusy(document)
             ) {
               void openSaveAsPanel(context.tabId);
-            } else if (
-              payload.command === "preview" &&
-              context.viewModeAvailable
-            ) {
-              handleMarkdownPreviewToggle(context.tabId, context.documentId);
+            } else if (payload.command === "preview") {
+              if (context.viewLanguage === "markdown") {
+                handleMarkdownPreviewToggle(context.tabId, context.documentId);
+              } else if (context.viewLanguage === "mermaid") {
+                handleMermaidPreviewToggle(context.tabId, context.documentId);
+              }
             } else if (
               payload.command === "wysiwyg" &&
-              context.viewModeAvailable
+              context.viewLanguage === "markdown"
             ) {
               handleMarkdownWysiwygToggle(context.tabId, context.documentId);
             }
@@ -2487,13 +2491,17 @@ function App() {
   const markdownWysiwygOpen = activeTab?.markdownWysiwygOpen ?? false;
   const menuTabId = tabSession.activeTabId;
   const menuDocumentId = session.id;
-  // View > Preview / WYSIWYG 跟随活动标签：仅 Markdown 可用，勾选互斥且与窗口内实际视图
-  // 一致；不可用（非 Markdown、锁定）时两项禁用且不勾选。语言、可用性或任一勾选变化
-  // 都发布新版本，使排队中的旧点击失效。
-  const menuViewModeAvailable = activeLanguage === "markdown" && !busy;
-  const menuPreviewChecked =
-    menuViewModeAvailable && markdownPreviewOpen && !markdownWysiwygOpen;
-  const menuWysiwygChecked = menuViewModeAvailable && markdownWysiwygOpen;
+  const mermaidPreviewOpen = activeTab?.mermaidPreviewOpen ?? false;
+  const menuViewLanguage =
+    activeLanguage === "markdown" || activeLanguage === "mermaid" ? activeLanguage : null;
+  const menuPreviewAvailable = !busy && menuViewLanguage !== null;
+  const menuWysiwygAvailable = !busy && menuViewLanguage === "markdown";
+  const menuPreviewChecked = menuPreviewAvailable && (
+    menuViewLanguage === "mermaid"
+      ? mermaidPreviewOpen
+      : markdownPreviewOpen && !markdownWysiwygOpen
+  );
+  const menuWysiwygChecked = menuWysiwygAvailable && markdownWysiwygOpen;
   useLayoutEffect(() => {
     if (!editorMenuArmed) return;
     const revision = ++editorMenuRevision;
@@ -2505,10 +2513,11 @@ function App() {
           documentId: menuDocumentId,
           saveAvailable: canSave,
           saveAsAvailable: canSaveAs,
-          viewModeAvailable: menuViewModeAvailable,
+          viewLanguage: menuViewLanguage,
         };
     void syncEditorMenu(revision, !busy, canSave, canSaveAs, {
-      available: menuViewModeAvailable,
+      previewAvailable: menuPreviewAvailable,
+      wysiwygAvailable: menuWysiwygAvailable,
       previewChecked: menuPreviewChecked,
       wysiwygChecked: menuWysiwygChecked,
     }).catch(() => {});
@@ -2522,7 +2531,9 @@ function App() {
     canSaveAs,
     menuTabId,
     menuDocumentId,
-    menuViewModeAvailable,
+    menuViewLanguage,
+    menuPreviewAvailable,
+    menuWysiwygAvailable,
     menuPreviewChecked,
     menuWysiwygChecked,
   ]);
@@ -2619,7 +2630,6 @@ function App() {
     pane.addEventListener("scroll", handlePreviewScroll, { passive: true });
     return () => pane.removeEventListener("scroll", handlePreviewScroll);
   }, [markdownPreviewVisible, markdownPreview]);
-  const mermaidPreviewOpen = activeTab?.mermaidPreviewOpen ?? false;
   const mermaidPreviewVisible =
     activeLanguage === "mermaid" && mermaidPreviewOpen;
   const mermaidPreview =
@@ -2794,24 +2804,6 @@ function App() {
                 </button>
               )}
             </>
-          )}
-          {activeLanguage === "mermaid" && (
-            <button
-              type="button"
-              className={`preview-toggle mermaid-preview-toggle ${
-                mermaidPreviewOpen ? "is-active" : ""
-              }`}
-              onClick={handleMermaidPreviewToggle}
-              disabled={busy}
-              aria-pressed={mermaidPreviewOpen}
-              aria-label={
-                mermaidPreviewOpen
-                  ? "Hide Mermaid preview"
-                  : "Show Mermaid preview"
-              }
-            >
-              Preview
-            </button>
           )}
         </div>
         <div className="backend-state" aria-live="polite">

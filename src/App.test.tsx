@@ -57,7 +57,7 @@ const tauriEventMock = vi.hoisted(() => ({
     openAvailable: false,
     saveAvailable: false,
     saveAsAvailable: false,
-    viewMode: { available: false, previewChecked: false, wysiwygChecked: false },
+    viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
   },
   unlisten: vi.fn(),
 }));
@@ -401,7 +401,7 @@ function resetTauriWindowMock() {
     openAvailable: false,
     saveAvailable: false,
     saveAsAvailable: false,
-    viewMode: { available: false, previewChecked: false, wysiwygChecked: false },
+    viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
   };
   tauriEventMock.unlisten.mockReset();
 }
@@ -1768,15 +1768,12 @@ describe("App tab session", () => {
     expect(tabTitles()).toEqual(["Untitled", "diagram.mmd"]);
     expect(container.querySelector(".statusbar-language")?.textContent).toBe("Mermaid");
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: false,
+      previewAvailable: true,
+      wysiwygAvailable: false,
       previewChecked: false,
       wysiwygChecked: false,
     });
-    expect(
-      container
-        .querySelector<HTMLButtonElement>(".mermaid-preview-toggle")
-        ?.getAttribute("aria-pressed"),
-    ).toBe("false");
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(false);
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
     expect(container.querySelector(".mermaid-preview-pane")).toBeNull();
   });
@@ -3397,7 +3394,7 @@ describe("App Markdown preview", () => {
   it("keeps the View mode items disabled for non-Markdown documents", async () => {
     await act(async () => root.render(<App />));
 
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
+    expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(false);
 
     await act(async () => {
       dispatchOpenMenu();
@@ -3409,7 +3406,8 @@ describe("App Markdown preview", () => {
       );
     });
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: false,
+      previewAvailable: false,
+      wysiwygAvailable: false,
       previewChecked: false,
       wysiwygChecked: false,
     });
@@ -3873,7 +3871,8 @@ describe("App Markdown preview", () => {
       );
     });
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: true,
+      previewAvailable: true,
+      wysiwygAvailable: true,
       previewChecked: false,
       wysiwygChecked: false,
     });
@@ -3887,7 +3886,8 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".markdown-wysiwyg-editor")).not.toBeNull();
     expect(container.querySelector(".editor-source-pane")).toBeNull();
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: true,
+      previewAvailable: true,
+      wysiwygAvailable: true,
       previewChecked: false,
       wysiwygChecked: true,
     });
@@ -3899,7 +3899,8 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
     expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: true,
+      previewAvailable: true,
+      wysiwygAvailable: true,
       previewChecked: true,
       wysiwygChecked: false,
     });
@@ -3907,7 +3908,7 @@ describe("App Markdown preview", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".new-tab-button")?.click();
     });
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
+    expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(false);
 
     const markdownTab = Array.from(
       container.querySelectorAll<HTMLButtonElement>(".document-tab-select"),
@@ -4002,7 +4003,8 @@ describe("App Markdown preview", () => {
     await act(async () => root.render(<App />));
     await openQueuedDocument("toggle.md");
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: true,
+      previewAvailable: true,
+      wysiwygAvailable: true,
       previewChecked: false,
       wysiwygChecked: false,
     });
@@ -4026,7 +4028,8 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
     expect(container.querySelector(".editor-source-pane")).not.toBeNull();
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: true,
+      previewAvailable: true,
+      wysiwygAvailable: true,
       previewChecked: false,
       wysiwygChecked: false,
     });
@@ -4035,7 +4038,8 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".markdown-wysiwyg-editor")).not.toBeNull();
     expect(container.querySelector(".editor-source-pane")).toBeNull();
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: true,
+      previewAvailable: true,
+      wysiwygAvailable: true,
       previewChecked: false,
       wysiwygChecked: true,
     });
@@ -4043,7 +4047,8 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
     expect(container.querySelector(".editor-source-pane")).not.toBeNull();
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: true,
+      previewAvailable: true,
+      wysiwygAvailable: true,
       previewChecked: false,
       wysiwygChecked: false,
     });
@@ -4053,7 +4058,7 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
   });
 
-  it("keeps each Markdown tab's view mode and disables the items for plain text and Mermaid tabs", async () => {
+  it("routes Preview by active language and preserves each tab’s mode", async () => {
     queueDocuments([
       { id: "md-a", path: "/tmp/a.md", displayName: "a.md", content: "# A" },
       { id: "md-b", path: "/tmp/b.md", displayName: "b.md", content: "# B" },
@@ -4067,7 +4072,8 @@ describe("App Markdown preview", () => {
 
     await openQueuedDocument("b.md");
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: true,
+      previewAvailable: true,
+      wysiwygAvailable: true,
       previewChecked: false,
       wysiwygChecked: false,
     });
@@ -4083,7 +4089,8 @@ describe("App Markdown preview", () => {
     await openQueuedDocument("c.txt");
     expect(container.querySelector(".statusbar-language")?.textContent).toBe("Plain Text");
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: false,
+      previewAvailable: false,
+      wysiwygAvailable: false,
       previewChecked: false,
       wysiwygChecked: false,
     });
@@ -4094,17 +4101,27 @@ describe("App Markdown preview", () => {
       expect(container.querySelector(".statusbar-language")?.textContent).toBe("Mermaid");
     });
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: false,
+      previewAvailable: true,
+      wysiwygAvailable: false,
       previewChecked: false,
       wysiwygChecked: false,
     });
     expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
-    // 独立 Mermaid 预览按钮仍可用；接入 View > Preview 由 T07-05 承接。
-    const mermaidToggle = container.querySelector<HTMLButtonElement>(".mermaid-preview-toggle");
-    expect(mermaidToggle).not.toBeNull();
-    await act(async () => mermaidToggle?.click());
+    expect(container.querySelector(".mermaid-preview-toggle")).toBeNull();
+    await clickWysiwygMenu();
+    expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
+    await clickPreviewMenu();
     expect(container.querySelector(".mermaid-preview-pane")).not.toBeNull();
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
+
+    const mermaidRevision = tauriEventMock.editorMenu.revision;
+    await selectTab("a.md");
+    await act(async () => dispatchPreviewMenu(mermaidRevision));
+    expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
+    expect(container.querySelector(".mermaid-preview-pane")).toBeNull();
+    await selectTab("d.mmd");
+    expect(container.querySelector(".mermaid-preview-pane")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
 
     await selectTab("b.md");
     expect(tauriEventMock.editorMenu.viewMode.wysiwygChecked).toBe(true);
@@ -4149,7 +4166,8 @@ describe("App Markdown preview", () => {
     });
     await act(async () => dispatchSaveMenu());
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: false,
+      previewAvailable: false,
+      wysiwygAvailable: false,
       previewChecked: false,
       wysiwygChecked: false,
     });
@@ -4169,34 +4187,38 @@ describe("App Markdown preview", () => {
       }),
     );
     await vi.waitFor(() => {
-      expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
+      expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(true);
     });
     expect(tauriEventMock.editorMenu.viewMode.wysiwygChecked).toBe(false);
     expect(sourceText()).toBe("# B edited");
   });
 
-  it("republishes the menu revision when Untitled enters or leaves Markdown through Syntax", async () => {
+  it("rejects old Preview commands when the same Untitled tab switches between Markdown and Mermaid", async () => {
     await act(async () => root.render(<App />));
     const plainRevision = tauriEventMock.editorMenu.revision;
     await emitSyntaxMode("markdown");
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
-    expect(tauriEventMock.editorMenu.revision).toBeGreaterThan(plainRevision);
+    expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(true);
     const markdownRevision = tauriEventMock.editorMenu.revision;
+    expect(markdownRevision).toBeGreaterThan(plainRevision);
 
     await emitSyntaxMode("mermaid");
+    expect(tauriEventMock.editorMenu.revision).toBeGreaterThan(markdownRevision);
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: false,
+      previewAvailable: true,
+      wysiwygAvailable: false,
       previewChecked: false,
       wysiwygChecked: false,
     });
-    expect(tauriEventMock.editorMenu.revision).toBeGreaterThan(markdownRevision);
     await act(async () => dispatchPreviewMenu(markdownRevision));
+    expect(container.querySelector(".mermaid-preview-pane")).toBeNull();
     await clickPreviewMenu();
-    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+    expect(container.querySelector(".mermaid-preview-pane")).not.toBeNull();
 
+    const mermaidRevision = tauriEventMock.editorMenu.revision;
     await emitSyntaxMode("markdown");
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
+    await act(async () => dispatchPreviewMenu(mermaidRevision));
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+    expect(container.querySelector(".mermaid-preview-pane")).toBeNull();
   });
 
   it("syncs the preview to the editor scroll when Markdown preview is visible", async () => {
@@ -4628,7 +4650,7 @@ describe("App Markdown preview", () => {
       );
     });
     // 只读不限制查看：两项可用且可切换，保存保持不可用。
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
+    expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(true);
     expect(tauriEventMock.editorMenu.saveAvailable).toBe(false);
 
     await act(async () => {
@@ -4690,7 +4712,8 @@ describe("App Markdown preview", () => {
       );
     });
     expect(tauriEventMock.editorMenu.viewMode).toEqual({
-      available: true,
+      previewAvailable: true,
+      wysiwygAvailable: true,
       previewChecked: false,
       wysiwygChecked: false,
     });
@@ -4743,7 +4766,7 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".statusbar-language")?.textContent).toBe(
       "Plain Text",
     );
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
+    expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(false);
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
 
     const markdownTab = Array.from(
@@ -4972,7 +4995,7 @@ describe("App Mermaid preview", () => {
     container.remove();
   });
 
-  function mockOpenMermaidDocument(initialContent: string) {
+  function mockOpenMermaidDocument(initialContent: string, readOnly = false) {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "health_check") {
         return { service: "document-core", version: "0.1.0" };
@@ -4986,11 +5009,14 @@ describe("App Mermaid preview", () => {
           encoding: { utf8: { bom: false } },
           lineEnding: "lf",
           fingerprint: { sizeBytes: initialContent.length, sha256: "mmd" },
-          readOnly: false,
+          readOnly,
         };
       }
       if (cmd === "read_document_content") {
         return new TextEncoder().encode(initialContent).buffer;
+      }
+      if (cmd === "prepare_save_as") {
+        return { fileName: "diagram.mmd", directory: null };
       }
       throw new Error(`unexpected invoke ${cmd}`);
     });
@@ -5009,17 +5035,10 @@ describe("App Mermaid preview", () => {
         "Mermaid",
       );
     });
-    const toggle = container.querySelector<HTMLButtonElement>(
-      ".mermaid-preview-toggle",
-    );
-    expect(toggle).not.toBeNull();
-    expect(toggle?.getAttribute("aria-pressed")).toBe("false");
-
-    await act(async () => {
-      toggle?.click();
-    });
-
-    expect(toggle?.getAttribute("aria-pressed")).toBe("true");
+    expect(container.querySelector(".mermaid-preview-toggle")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(false);
+    await clickPreviewMenu();
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
     expect(container.querySelector(".mermaid-preview-pane")).not.toBeNull();
     expect(container.querySelector(".mermaid-preview-loading")).not.toBeNull();
 
@@ -5056,6 +5075,37 @@ describe("App Mermaid preview", () => {
     });
   });
 
+  it("keeps read-only Mermaid preview available and rejects commands while Save As is open", async () => {
+    mockOpenMermaidDocument("flowchart TD\nA-->B", true);
+
+    await act(async () => root.render(<App />));
+    await act(async () => dispatchOpenMenu());
+    expect(container.querySelector(".readonly-badge")).not.toBeNull();
+    await clickPreviewMenu();
+    await vi.waitFor(() => {
+      expect(container.querySelector(".mermaid-preview-pane")).not.toBeNull();
+    });
+    const unlockedRevision = tauriEventMock.editorMenu.revision;
+
+    await act(async () => dispatchSaveAsMenu());
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      previewAvailable: false,
+      wysiwygAvailable: false,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+    await act(async () => dispatchPreviewMenu(unlockedRevision));
+    await clickPreviewMenu();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
+    await clickPreviewMenu();
+    expect(container.querySelector(".mermaid-preview-pane")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(false);
+  });
+
   it("shows Mermaid render errors without blocking editing", async () => {
     mockOpenMermaidDocument("flowchart TD\nBROKEN");
 
@@ -5063,9 +5113,7 @@ describe("App Mermaid preview", () => {
     await act(async () => {
       dispatchOpenMenu();
     });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".mermaid-preview-toggle")?.click();
-    });
+    await clickPreviewMenu();
 
     await vi.waitFor(() => {
       expect(container.querySelector(".mermaid-preview-pane.is-error")).not.toBeNull();
@@ -5120,9 +5168,7 @@ describe("App Mermaid preview", () => {
     await act(async () => {
       dispatchOpenMenu();
     });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".mermaid-preview-toggle")?.click();
-    });
+    await clickPreviewMenu();
     await vi.waitFor(() => {
       expect(container.querySelector(".mermaid-preview-content")?.innerHTML).toContain(
         "A--&gt;B",
@@ -5160,9 +5206,7 @@ describe("App Mermaid preview", () => {
     await act(async () => {
       dispatchOpenMenu();
     });
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".mermaid-preview-toggle")?.click();
-    });
+    await clickPreviewMenu();
     await vi.waitFor(() => {
       expect(container.querySelector(".mermaid-preview-content")?.innerHTML).toContain(
         "A--&gt;B",
@@ -5188,11 +5232,7 @@ describe("App Mermaid preview", () => {
     expect(container.querySelector(".statusbar-language")?.textContent).toBe(
       "Mermaid",
     );
-    expect(
-      container
-        .querySelector<HTMLButtonElement>(".mermaid-preview-toggle")
-        ?.getAttribute("aria-pressed"),
-    ).toBe("true");
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
     expect(container.querySelector(".mermaid-preview-pane")).not.toBeNull();
   });
 });
@@ -9204,7 +9244,7 @@ describe("App syntax mode menu", () => {
 
     await emitSyntaxMode("markdown");
     expect(statusLanguage()).toBe("Markdown");
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
+    expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(true);
     expect(container.querySelector(".format-fence-button")).not.toBeNull();
 
     await act(async () => {
@@ -9230,7 +9270,7 @@ describe("App syntax mode menu", () => {
 
     await emitSyntaxMode("plain-text");
     expect(statusLanguage()).toBe("Plain Text");
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
+    expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(false);
     expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
     expect(container.querySelector(".cm-content")?.textContent).toContain("# Draft");
   });
@@ -9246,20 +9286,18 @@ describe("App syntax mode menu", () => {
       container.querySelector<HTMLButtonElement>(".new-tab-button")?.click();
     });
     expect(statusLanguage()).toBe("Plain Text");
-    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
+    expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(false);
 
     await emitSyntaxMode("mermaid");
     expect(statusLanguage()).toBe("Mermaid");
-    const mermaidToggle = container.querySelector<HTMLButtonElement>(
-      ".mermaid-preview-toggle",
-    );
-    expect(mermaidToggle).not.toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(true);
+    expect(tauriEventMock.editorMenu.viewMode.wysiwygAvailable).toBe(false);
 
     const editable = container.querySelector<HTMLElement>(".cm-content");
     const view = editable === null ? null : EditorView.findFromDOM(editable);
     await act(async () => {
       view?.dispatch({ changes: { from: 0, insert: "flowchart TD\nA-->B" } });
-      mermaidToggle?.click();
+      dispatchPreviewMenu();
     });
     await vi.waitFor(() => {
       expect(container.querySelector(".mermaid-preview-content")?.innerHTML).toContain(

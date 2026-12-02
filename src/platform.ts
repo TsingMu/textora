@@ -46,9 +46,10 @@ export type EditorMenuCommand = {
   revision: number;
 };
 
-/** `View > Preview` / `View > WYSIWYG` 的投影：不可用时两项禁用且不勾选。 */
+/** `View > Preview` / `View > WYSIWYG` 的投影：每项不可用时禁用且不勾选。 */
 export type EditorViewMode = {
-  available: boolean;
+  previewAvailable: boolean;
+  wysiwygAvailable: boolean;
   previewChecked: boolean;
   wysiwygChecked: boolean;
 };

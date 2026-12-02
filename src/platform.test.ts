@@ -35,14 +35,14 @@ beforeEach(() => {
 
 it("synchronizes Open, Save, Save As and the View mode checks together with the native menu revision", async () => {
   invokeMock.mockResolvedValue(undefined);
-  const viewMode = { available: true, previewChecked: false, wysiwygChecked: true };
+  const viewMode = { previewAvailable: true, wysiwygAvailable: false, previewChecked: true, wysiwygChecked: false };
   await syncEditorMenu(4, true, false, true, viewMode);
   expect(invokeMock).toHaveBeenCalledWith("sync_editor_menu", {
     revision: 4,
     openAvailable: true,
     saveAvailable: false,
     saveAsAvailable: true,
-    viewMode: { available: true, previewChecked: false, wysiwygChecked: true },
+    viewMode: { previewAvailable: true, wysiwygAvailable: false, previewChecked: true, wysiwygChecked: false },
   });
 });
 

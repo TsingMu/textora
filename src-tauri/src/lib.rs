@@ -195,12 +195,12 @@ struct EditorMenuCommand {
     revision: u64,
 }
 
-/// `View > Preview` / `View > WYSIWYG` 的投影：两项共同描述活动标签的视图模式，不可用时
-/// 两项都禁用且不勾选。
+/// `View > Preview` / `View > WYSIWYG` 的投影：每项独立启用，不可用时不勾选。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EditorViewMode {
-    available: bool,
+    preview_available: bool,
+    wysiwyg_available: bool,
     preview_checked: bool,
     wysiwyg_checked: bool,
 }
@@ -221,7 +221,7 @@ struct EditorMenuProjection {
 fn apply_editor_menu_projection(
     revision: &EditorMenuRevision,
     window_generation: u64,
-    projection: EditorMenuProjection,
+    mut projection: EditorMenuProjection,
     apply: impl FnOnce(EditorMenuProjection) -> Result<(), String>,
 ) -> Result<(), String> {
     if window_generation != revision.window_generation.load(Ordering::Relaxed)
@@ -229,6 +229,8 @@ fn apply_editor_menu_projection(
     {
         return Ok(());
     }
+    projection.view_mode.preview_checked &= projection.view_mode.preview_available;
+    projection.view_mode.wysiwyg_checked &= projection.view_mode.wysiwyg_available;
     apply(projection)?;
     revision
         .preview_checked
@@ -266,10 +268,10 @@ fn set_editor_menu_enabled(
         .set_checked(projection.view_mode.wysiwyg_checked)
         .map_err(|error| error.to_string())?;
     preview
-        .set_enabled(projection.view_mode.available)
+        .set_enabled(projection.view_mode.preview_available)
         .map_err(|error| error.to_string())?;
     wysiwyg
-        .set_enabled(projection.view_mode.available)
+        .set_enabled(projection.view_mode.wysiwyg_available)
         .map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -900,7 +902,8 @@ mod tests {
             save: true,
             save_as: true,
             view_mode: EditorViewMode {
-                available: false,
+                preview_available: false,
+                wysiwyg_available: false,
                 preview_checked: false,
                 wysiwyg_checked: false,
             },
@@ -909,7 +912,8 @@ mod tests {
 
     fn view_mode(preview_checked: bool, wysiwyg_checked: bool) -> EditorViewMode {
         EditorViewMode {
-            available: true,
+            preview_available: true,
+            wysiwyg_available: true,
             preview_checked,
             wysiwyg_checked,
         }
@@ -1066,6 +1070,28 @@ mod tests {
         // 主窗口销毁后清空勾选。
         revision.reset();
         assert_eq!(revision.view_mode_checked("preview"), Some(false));
+        assert_eq!(revision.view_mode_checked("wysiwyg"), Some(false));
+    }
+
+    #[test]
+    fn preview_can_be_enabled_independently_of_wysiwyg() {
+        let revision = EditorMenuRevision::default();
+        let mut mermaid = projection(1);
+        mermaid.view_mode = EditorViewMode {
+            preview_available: true,
+            wysiwyg_available: false,
+            preview_checked: true,
+            wysiwyg_checked: true,
+        };
+        apply_editor_menu_projection(&revision, 0, mermaid, |applied| {
+            assert!(applied.view_mode.preview_available);
+            assert!(applied.view_mode.preview_checked);
+            assert!(!applied.view_mode.wysiwyg_available);
+            assert!(!applied.view_mode.wysiwyg_checked);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(revision.view_mode_checked("preview"), Some(true));
         assert_eq!(revision.view_mode_checked("wysiwyg"), Some(false));
     }
 
