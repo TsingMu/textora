@@ -1027,26 +1027,6 @@ textarea {
   gap: 14px;
 }
 
-.save-button {
-  padding: 4px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  background: var(--accent);
-  color: #fffaf3;
-  font-size: 12px;
-  cursor: pointer;
-  transition: opacity 0.12s ease;
-}
-
-.save-button:hover:not(:disabled) {
-  opacity: 0.9;
-}
-
-.save-button:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
 .save-as-button,
 .column-sequence-button,
 .format-fence-button,
@@ -1456,13 +1436,6 @@ textarea {
     background: #3a3029;
   }
 
-  .save-button {
-    border-color: #c76642;
-    background: #c76642;
-    color: #fff4ea;
-  }
-
-  .save-button:disabled,
   .save-as-button:disabled,
   .column-sequence-button:disabled,
   .format-fence-button:disabled,

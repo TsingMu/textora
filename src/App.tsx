@@ -137,6 +137,14 @@ let tauriEventModulePromise: Promise<typeof import("@tauri-apps/api/event")> | n
   null;
 let editorMenuRevision = 0;
 
+function canSaveDocument(document: DocumentSession): boolean {
+  return (
+    !isBusy(document) &&
+    !document.readOnly &&
+    (document.path === null || document.isDirty)
+  );
+}
+
 function importTauriEventApi(): Promise<typeof import("@tauri-apps/api/event")> {
   tauriEventModulePromise ??= import("@tauri-apps/api/event");
   return tauriEventModulePromise;
@@ -339,10 +347,11 @@ function App() {
   // 原生 View > Syntax 监听注册完成后置位；此前不同步菜单，菜单保持初始禁用。
   const [syntaxMenuArmed, setSyntaxMenuArmed] = useState(false);
   const [editorMenuArmed, setEditorMenuArmed] = useState(false);
-  const openMenuContextRef = useRef<{
+  const editorMenuContextRef = useRef<{
     revision: number;
     tabId: string;
     documentId: string;
+    saveAvailable: boolean;
   } | null>(null);
   const sessionRef = useRef(session);
   const tabSessionRef = useRef(tabSession);
@@ -367,6 +376,7 @@ function App() {
     validDocumentIds: readonly string[];
   } | null>(null);
   const saveAsPanelRevisionRef = useRef(0);
+  const firstSaveMenuTargetRef = useRef<{ tabId: string; documentId: string } | null>(null);
   const externalReloadsRef = useRef(new Set<string>());
   const focusRefreshesRef = useRef(new Set<string>());
   const previewContentRef = useRef<HTMLDivElement>(null);
@@ -1609,7 +1619,7 @@ function App() {
     }
   }
 
-  async function openSaveAsPanel() {
+  async function openSaveAsPanel(menuTabId?: string) {
     const current = sessionRef.current;
     const documentId = current.path === null ? null : current.id;
     // 首次保存（无路径标签）的建议文件名：以打开面板时的完整显示名与临时语法模式为
@@ -1627,14 +1637,25 @@ function App() {
         : null;
     const revision = saveAsPanelRevisionRef.current + 1;
     saveAsPanelRevisionRef.current = revision;
-    setSaveAsPanel({
-      open: true,
-      status: "preparing",
-      fileName: suggestedName ?? current.displayName,
-      directory: null,
-      replacePending: false,
-      errorMessage: null,
-    });
+    const showPanel = () => {
+      setSaveAsPanel({
+        open: true,
+        status: "preparing",
+        fileName: suggestedName ?? current.displayName,
+        directory: null,
+        replacePending: false,
+        errorMessage: null,
+      });
+    };
+    if (menuTabId === undefined) {
+      firstSaveMenuTargetRef.current = null;
+      showPanel();
+    } else {
+      firstSaveMenuTargetRef.current = { tabId: menuTabId, documentId: current.id };
+      // 提交模态前可能已有标签切换排队。绑定原标签，再以提交后的活动标签复核。
+      flushSync(showPanel);
+      if (!validateFirstSaveMenuTarget()) return;
+    }
     try {
       const draft = await prepareSaveAs(documentId);
       if (saveAsPanelRevisionRef.current !== revision) return;
@@ -1662,12 +1683,26 @@ function App() {
   function cancelSaveAsPanel() {
     if (saveAsPanel.status === "saving") return;
     saveAsPanelRevisionRef.current += 1;
+    firstSaveMenuTargetRef.current = null;
     clearCloseIntent();
     setSaveAsPanel((panel) => ({ ...panel, open: false }));
   }
 
+  function validateFirstSaveMenuTarget(): boolean {
+    const target = firstSaveMenuTargetRef.current;
+    if (
+      target === null ||
+      (tabSessionRef.current.activeTabId === target.tabId &&
+        sessionRef.current.id === target.documentId)
+    ) {
+      return true;
+    }
+    cancelSaveAsPanel();
+    return false;
+  }
+
   async function handleChooseSaveDirectory() {
-    if (saveAsPanel.status !== "idle") return;
+    if (saveAsPanel.status !== "idle" || !validateFirstSaveMenuTarget()) return;
     const current = sessionRef.current;
     const documentId = current.path === null ? null : current.id;
     const revision = saveAsPanelRevisionRef.current;
@@ -1703,15 +1738,22 @@ function App() {
   }
 
   async function performSaveAs(panel: SaveAsPanelState) {
+    if (!validateFirstSaveMenuTarget()) return;
     const current = sessionRef.current;
+    const tabId = tabSessionRef.current.activeTabId;
     const documentId = current.path === null ? null : current.id;
     const closeIntent = closeIntentRef.current;
+    const updateTarget = (update: (document: DocumentSession) => DocumentSession) => {
+      updateTabDocument(tabId, (document) =>
+        document.id === current.id ? update(document) : document,
+      );
+    };
     setSaveAsPanel((value) => ({
       ...value,
       status: "saving",
       errorMessage: null,
     }));
-    setSession((value) => ({
+    updateTarget((value) => ({
       ...value,
       saveStatus: "saving",
       saveError: null,
@@ -1725,13 +1767,12 @@ function App() {
         lineEnding: saveFormat.lineEnding,
         content: current.content,
       });
+      firstSaveMenuTargetRef.current = null;
       setSaveAsPanel((value) => ({ ...value, open: false, status: "idle" }));
-      setSession((value) => commitSavedAs(value, descriptor));
+      updateTarget((value) => commitSavedAs(value, descriptor));
       // 首次保存成功：清除该标签的临时语法模式，此后语言、高亮与原生菜单按实际路径
       // 识别；取消、冲突等待或失败路径不会走到这里，临时选择保持不变。
-      setTabSession((current) =>
-        clearTabSyntaxMode(current, tabSessionRef.current.activeTabId),
-      );
+      setTabSession((state) => clearTabSyntaxMode(state, tabId));
       if (closeIntent !== null) {
         await finishCloseIntent(closeIntent, [
           closeIntent.active.documentId,
@@ -1746,20 +1787,20 @@ function App() {
       if (error.code === "save-conflict-content-changed") {
         setSaveAsPanel((value) => ({ ...value, open: false, status: "idle" }));
         setConflictOperation({ status: "idle", errorMessage: null });
-        setSession((value) => failSave(value, error));
+        updateTarget((value) => failSave(value, error));
         return;
       }
       if (error.code === "save-conflict-target-missing") {
         setSaveAsPanel((value) => ({ ...value, open: false, status: "idle" }));
         showFileMissingForTab(
-          tabSession.activeTabId,
+          tabId,
           current.id,
           current.path ?? undefined,
           { allowBusy: true },
         );
         return;
       }
-      setSession((value) => cancelSave(value));
+      updateTarget(cancelSave);
       setSaveAsPanel((value) => ({
         ...value,
         status: "idle",
@@ -1778,7 +1819,8 @@ function App() {
       saveAsPanel.status !== "idle" ||
       saveAsPanel.directory === null ||
       invalidSaveFileName(saveAsPanel.fileName) ||
-      (session.lineEnding === "mixed" && !mixedLineEndingConfirmed)
+      (session.lineEnding === "mixed" && !mixedLineEndingConfirmed) ||
+      !validateFirstSaveMenuTarget()
     ) {
       return;
     }
@@ -1787,6 +1829,7 @@ function App() {
       return;
     }
 
+    const revision = saveAsPanelRevisionRef.current;
     setSaveAsPanel((panel) => ({
       ...panel,
       status: "previewing",
@@ -1801,6 +1844,8 @@ function App() {
         currentTabId: tabSessionRef.current.activeTabId,
         knownDocuments: knownDocumentPathsForTabs(tabSessionRef.current),
       });
+      if (saveAsPanelRevisionRef.current !== revision) return;
+      if (!validateFirstSaveMenuTarget()) return;
       if (preview.occupiedTabId != null) {
         setSaveAsPanel((panel) => ({
           ...panel,
@@ -1821,6 +1866,7 @@ function App() {
       }
       await performSaveAs(saveAsPanel);
     } catch (err) {
+      if (saveAsPanelRevisionRef.current !== revision) return;
       const error: DocumentCommandError = isDocumentCommandError(err)
         ? err
         : { code: "save-failed", message: "target preview failed" };
@@ -1910,22 +1956,31 @@ function App() {
     setCloseConfirmPending(true);
   }
 
-  function handleSaveClick() {
-    // 新建文档（无路径）经格式选择进入首次保存流程；已打开文档走普通原路径保存。
-    if (session.path === null) {
-      if (isBusy(session)) {
-        return;
-      }
-      void openSaveAsPanel();
+  function handleSaveCommand(tabId: string, document: DocumentSession) {
+    if (document.path === null) {
+      void openSaveAsPanel(tabId);
       return;
     }
-    const next = requestSave(session);
-    if (next === session) {
-      return;
-    }
-    setSession(next);
-    if (next.saveStatus === "saving") {
-      void runSavePipeline(tabSession.activeTabId, next.id, next.content);
+    // 按标签提交保存态，并采用同一次提交中的内容快照。
+    let saving: DocumentSession | undefined;
+    flushSync(() => {
+      updateTabSession((state) => {
+        if (state.activeTabId !== tabId) return state;
+        return updateDocumentByTabId(state, tabId, (current) => {
+          if (current.id !== document.id) return current;
+          const next = requestSave(current);
+          if (next !== current) saving = next;
+          return next;
+        });
+      });
+    });
+    if (
+      saving !== undefined &&
+      tabSessionRef.current.tabs.some(
+        (tab) => tab.tabId === tabId && tab.document === saving,
+      )
+    ) {
+      void runSavePipeline(tabId, saving.id, saving.content);
     }
   }
 
@@ -2336,6 +2391,7 @@ function App() {
     fileMissingPending !== null ||
     closeConfirmPending;
   busyRef.current = busy;
+  const canSave = !busy && canSaveDocument(session);
 
   useEffect(() => {
     let cancelled = false;
@@ -2347,16 +2403,17 @@ function App() {
         const stopListening = await listen<EditorMenuCommand>(
           EDITOR_MENU_COMMAND_EVENT,
           ({ payload }) => {
-            const context = openMenuContextRef.current;
+            const context = editorMenuContextRef.current;
             const state = tabSessionRef.current;
+            const document = activeDocument(state);
             if (
               cancelled ||
-              payload?.command !== "open" ||
               context === null ||
-              payload.revision !== context.revision ||
+              payload?.revision !== context.revision ||
               state.activeTabId !== context.tabId ||
-              activeDocument(state).id !== context.documentId ||
+              document.id !== context.documentId ||
               busyRef.current ||
+              isBusy(document) ||
               systemOpenDrainRef.current ||
               closeConfirmPendingRef.current ||
               fileMissingPendingRef.current !== null
@@ -2364,11 +2421,19 @@ function App() {
               return;
             }
 
-            // 在选择文件前提交打开中状态，使重复或迟到的菜单事件立即失效。
-            flushSync(() => {
-              updateTabDocument(context.tabId, (current) => startLoading(current));
-            });
-            void runOpenPipeline(context.tabId);
+            if (payload.command === "open") {
+              // 在选择文件前提交打开中状态，使重复或迟到的菜单事件立即失效。
+              flushSync(() => {
+                updateTabDocument(context.tabId, (current) => startLoading(current));
+              });
+              void runOpenPipeline(context.tabId);
+            } else if (
+              payload.command === "save" &&
+              context.saveAvailable &&
+              canSaveDocument(document)
+            ) {
+              handleSaveCommand(context.tabId, document);
+            }
           },
         );
         if (cancelled) {
@@ -2378,7 +2443,7 @@ function App() {
         unlisten = stopListening;
         setEditorMenuArmed(true);
       } catch {
-        // 监听未注册时，原生打开项维持禁用。
+        // 监听未注册时，原生文件命令维持禁用。
       }
     })();
     return () => {
@@ -2392,14 +2457,14 @@ function App() {
   useLayoutEffect(() => {
     if (!editorMenuArmed) return;
     const revision = ++editorMenuRevision;
-    openMenuContextRef.current = busy
+    editorMenuContextRef.current = busy
       ? null
-      : { revision, tabId: menuTabId, documentId: menuDocumentId };
-    void syncEditorMenu(revision, !busy).catch(() => {});
+      : { revision, tabId: menuTabId, documentId: menuDocumentId, saveAvailable: canSave };
+    void syncEditorMenu(revision, !busy, canSave).catch(() => {});
     return () => {
-      openMenuContextRef.current = null;
+      editorMenuContextRef.current = null;
     };
-  }, [editorMenuArmed, busy, menuTabId, menuDocumentId]);
+  }, [editorMenuArmed, busy, canSave, menuTabId, menuDocumentId]);
 
   // 恢复和现有模态结束后串行消费系统文件队列。revision 只表示“可能有新请求”；一次
   // drain 会读到队列为空，attempted 门禁避免 in-flight 状态自身触发空轮询循环。
@@ -2445,8 +2510,6 @@ function App() {
   const saveFileNameInvalid = invalidSaveFileName(saveAsPanel.fileName);
   const mixedSaveBlocked =
     session.lineEnding === "mixed" && !mixedLineEndingConfirmed;
-  const canSave =
-    !session.readOnly && !busy && (session.path === null || session.isDirty);
   const canSaveAs = session.path !== null && !busy;
   const canEdit = !editorLocked;
   // 有效语言统一驱动高亮、状态栏和格式专属能力：Untitled 采用用户选择的 Syntax，
@@ -2647,15 +2710,6 @@ function App() {
             </span>
             <span>Textora</span>
           </div>
-          <button
-            type="button"
-            className="save-button"
-            onClick={handleSaveClick}
-            disabled={!canSave}
-            aria-label="Save the current file"
-          >
-            Save
-          </button>
           <button
             type="button"
             className="save-as-button"

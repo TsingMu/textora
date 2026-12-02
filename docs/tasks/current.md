@@ -12,6 +12,13 @@
 
 ## 最近完成
 
+### T07-02：从 macOS File 菜单保存当前文档
+
+- **状态**：已完成
+- **开始日期 / 完成日期**：2026-12-01 / 2026-12-02
+- **TASK / RESULT**：[实现任务](T07-native-editor-menu/T07-02-save/TASK.md) / [验收记录](T07-native-editor-menu/T07-02-save/RESULT.md)
+- **结果与验证**：`File > Save` 和 `⌘S` 共用普通及首次保存，已移除原窗口按钮。758 项前端测试、176 项 Rust 测试、release 构建与 macOS 原路径保存、首次保存取消和 CRLF 字节对照通过。
+
 ### T07-01：从 macOS File 菜单打开文件
 
 - **状态**：已完成
@@ -25,10 +32,3 @@
 - **开始日期 / 完成日期**：2026-12-01 / 2026-12-01
 - **TASK / RESULT**：[实现任务](T06-column-ruler-visibility/TASK.md) / [验收记录](T06-column-ruler-visibility/RESULT.md)
 - **结果与验证**：新增 `View > Show Column Ruler`。753 项前端检查、176 项 Rust 测试、release 构建及 macOS 菜单、重启和选区保留验收通过。
-
-### T05：在所见即所得模式中新建 Markdown 表格
-
-- **状态**：已完成
-- **开始日期 / 完成日期**：2026-12-01 / 2026-12-01
-- **TASK / RESULT**：[实现任务](T05-wysiwyg-insert-table/TASK.md) / [验收记录](T05-wysiwyg-insert-table/RESULT.md)
-- **结果与验证**：支持在顶层块边界新建指定尺寸表格，默认三列两行。749 项自动化、release 构建和 macOS 保存重开及 CRLF 字节对照通过。
