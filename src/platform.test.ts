@@ -33,13 +33,14 @@ beforeEach(() => {
   invokeMock.mockReset();
 });
 
-it("synchronizes Open and Save availability together with the native menu revision", async () => {
+it("synchronizes Open, Save and Save As availability together with the native menu revision", async () => {
   invokeMock.mockResolvedValue(undefined);
-  await syncEditorMenu(4, true, false);
+  await syncEditorMenu(4, true, false, true);
   expect(invokeMock).toHaveBeenCalledWith("sync_editor_menu", {
     revision: 4,
     openAvailable: true,
     saveAvailable: false,
+    saveAsAvailable: true,
   });
 });
 

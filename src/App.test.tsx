@@ -52,7 +52,12 @@ const tauriEventMock = vi.hoisted(() => ({
   syntaxModeHandler: undefined as ((payload: { mode: string }) => void) | undefined,
   systemOpenHandler: undefined as (() => void) | undefined,
   editorMenuHandler: undefined as ((payload: EditorMenuCommand) => void) | undefined,
-  editorMenu: { revision: 0, openAvailable: false, saveAvailable: false },
+  editorMenu: {
+    revision: 0,
+    openAvailable: false,
+    saveAvailable: false,
+    saveAsAvailable: false,
+  },
   unlisten: vi.fn(),
 }));
 const mermaidPreviewMock = vi.hoisted(() => ({
@@ -347,6 +352,11 @@ function dispatchSaveMenu(revision = tauriEventMock.editorMenu.revision) {
   tauriEventMock.editorMenuHandler?.({ command: "save", revision });
 }
 
+function dispatchSaveAsMenu(revision = tauriEventMock.editorMenu.revision) {
+  expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
+  tauriEventMock.editorMenuHandler?.({ command: "save-as", revision });
+}
+
 function resetTauriWindowMock() {
   tauriWindowMock.focusHandler = undefined;
   tauriWindowMock.closeHandler = undefined;
@@ -363,7 +373,12 @@ function resetTauriWindowMock() {
   tauriEventMock.syntaxModeHandler = undefined;
   tauriEventMock.systemOpenHandler = undefined;
   tauriEventMock.editorMenuHandler = undefined;
-  tauriEventMock.editorMenu = { revision: 0, openAvailable: false, saveAvailable: false };
+  tauriEventMock.editorMenu = {
+    revision: 0,
+    openAvailable: false,
+    saveAvailable: false,
+    saveAsAvailable: false,
+  };
   tauriEventMock.unlisten.mockReset();
 }
 
@@ -1872,10 +1887,155 @@ describe("App save entry", () => {
 
     expect(tauriEventMock.editorMenu.openAvailable).toBe(false);
     expect(tauriEventMock.editorMenu.saveAvailable).toBe(false);
+    expect(tauriEventMock.editorMenu.saveAsAvailable).toBe(false);
 
     await act(async () => {
       resolveSelection?.(null);
     });
+  });
+
+  it("removes the window Save As button and keeps Save As disabled for an Untitled tab", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+    expect(container.querySelector(".save-as-button")).toBeNull();
+    expect(tauriEventMock.editorMenu.saveAsAvailable).toBe(false);
+    expect(tauriEventMock.editorMenu.saveAvailable).toBe(true);
+    await act(async () => dispatchSaveAsMenu());
+    expect(container.querySelector(".save-as-dialog")).toBeNull();
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("prepare_save_as");
+    // ⌘S 仍把 Untitled 送入首次保存面板。
+    await act(async () => dispatchSaveMenu());
+    expect(container.querySelector(".save-as-dialog")).not.toBeNull();
+    expect(invokeMock.mock.calls).toContainEqual(["prepare_save_as", { documentId: null }]);
+  });
+
+  it("opens a single Save As panel from the menu with the current file name and directory", async () => {
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, ...args: unknown[]) => {
+      if (command === "prepare_save_as") {
+        return Promise.resolve({
+          fileName: "notes.txt",
+          directory: { id: "grant-notes", displayName: "tmp" },
+        });
+      }
+      return baseInvoke(command, ...args);
+    });
+    await act(async () => root.render(<App />));
+    await act(async () => dispatchOpenMenu());
+    expect(container.querySelector(".save-as-button")).toBeNull();
+    expect(tauriEventMock.editorMenu.saveAvailable).toBe(false);
+    expect(tauriEventMock.editorMenu.saveAsAvailable).toBe(true);
+
+    const revision = tauriEventMock.editorMenu.revision;
+    await act(async () => {
+      dispatchSaveAsMenu(revision);
+      dispatchSaveAsMenu(revision);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(container.querySelectorAll(".save-as-dialog")).toHaveLength(1);
+    expect(tauriEventMock.editorMenu.saveAsAvailable).toBe(false);
+    expect(invokeMock.mock.calls.filter(([command]) => command === "prepare_save_as")).toEqual([
+      ["prepare_save_as", { documentId: "doc-9" }],
+    ]);
+    const chooser = container.querySelector(".save-as-dialog");
+    expect(chooser?.querySelector<HTMLInputElement>('input[type="text"]')?.value).toBe("notes.txt");
+    expect(chooser?.textContent).toContain("tmp");
+    // 干净文件上 ⇧⌘S 只打开面板，不触发普通保存写盘。
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("save_document");
+  });
+
+  it("keeps Save As available for a read-only source and opens the panel from the menu", async () => {
+    const descriptor = {
+      id: "doc-readonly",
+      path: "/tmp/locked.md",
+      displayName: "locked.md",
+      byteCount: 5,
+      encoding: { utf8: { bom: false } },
+      lineEnding: "lf",
+      fingerprint: { sizeBytes: 5, sha256: "ro" },
+      readOnly: true,
+    };
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, ...args: unknown[]) => {
+      if (command === "select_and_open_document") return Promise.resolve(descriptor);
+      if (command === "read_document_content") {
+        return Promise.resolve(new TextEncoder().encode("Hello").buffer);
+      }
+      return baseInvoke(command, ...args);
+    });
+    await act(async () => root.render(<App />));
+    await act(async () => dispatchOpenMenu());
+    expect(tauriEventMock.editorMenu.saveAvailable).toBe(false);
+    expect(tauriEventMock.editorMenu.saveAsAvailable).toBe(true);
+    await act(async () => dispatchSaveAsMenu());
+    expect(container.querySelector(".save-as-dialog")).not.toBeNull();
+    expect(invokeMock.mock.calls).toContainEqual([
+      "prepare_save_as",
+      { documentId: "doc-readonly" },
+    ]);
+  });
+
+  it("ignores duplicate and stale Save As menu events across tabs", async () => {
+    let openCount = 0;
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, ...args: unknown[]) => {
+      if (command === "select_and_open_document") {
+        openCount += 1;
+        const id = `doc-save-as-${openCount}`;
+        return Promise.resolve({
+          id,
+          path: `/tmp/${id}.txt`,
+          displayName: `${id}.txt`,
+          byteCount: 5,
+          encoding: { utf8: { bom: false } },
+          lineEnding: "lf",
+          fingerprint: { sizeBytes: 5, sha256: id },
+          readOnly: false,
+        });
+      }
+      return baseInvoke(command, ...args);
+    });
+    await act(async () => root.render(<App />));
+    await act(async () => dispatchOpenMenu());
+    await act(async () => dispatchOpenMenu());
+    const tabs = () => container.querySelectorAll<HTMLButtonElement>(".document-tab-select");
+    expect(tabs()).toHaveLength(3);
+
+    const saveAsRevision = tauriEventMock.editorMenu.revision;
+    await act(async () => {
+      dispatchSaveAsMenu(saveAsRevision);
+      dispatchSaveAsMenu(saveAsRevision);
+    });
+    expect(container.querySelectorAll(".save-as-dialog")).toHaveLength(1);
+    expect(tauriEventMock.editorMenu.saveAsAvailable).toBe(false);
+    expect(invokeMock.mock.calls.filter(([command]) => command === "prepare_save_as")).toEqual([
+      ["prepare_save_as", { documentId: "doc-save-as-2" }],
+    ]);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(container.querySelector(".save-as-dialog")).toBeNull();
+    expect(tauriEventMock.editorMenu.saveAsAvailable).toBe(true);
+
+    // 切到另一个已关联文件的标签后，旧版本事件不得为该标签打开面板。
+    await act(async () => tabs()[1]?.click());
+    expect(tauriEventMock.editorMenu.saveAsAvailable).toBe(true);
+    expect(tauriEventMock.editorMenu.revision).not.toBe(saveAsRevision);
+    await act(async () => dispatchSaveAsMenu(saveAsRevision));
+    expect(container.querySelector(".save-as-dialog")).toBeNull();
+    expect(invokeMock.mock.calls.filter(([command]) => command === "prepare_save_as")).toHaveLength(1);
+
+    // 当前版本事件才为活动标签打开面板。
+    await act(async () => dispatchSaveAsMenu());
+    expect(container.querySelector(".save-as-dialog")).not.toBeNull();
+    expect(invokeMock.mock.calls.filter(([command]) => command === "prepare_save_as")).toEqual([
+      ["prepare_save_as", { documentId: "doc-save-as-2" }],
+      ["prepare_save_as", { documentId: "doc-save-as-1" }],
+    ]);
   });
 
   it("save-as shows the inline target, uses bottom-right format, and associates the new target", async () => {
@@ -1948,7 +2108,7 @@ describe("App save entry", () => {
     });
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
 
     const chooser = container.querySelector(".save-as-dialog");
@@ -2105,7 +2265,7 @@ describe("App save entry", () => {
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
     const input = container.querySelector<HTMLInputElement>(
       '.save-as-dialog input[type="text"]',
@@ -2196,7 +2356,7 @@ describe("App save entry", () => {
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
 
     const chooser = container.querySelector(".save-as-dialog");
@@ -2271,7 +2431,7 @@ describe("App save entry", () => {
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
     await act(async () => {
       container
@@ -2325,7 +2485,7 @@ describe("App save entry", () => {
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
     await act(async () => {
       container
@@ -2386,7 +2546,7 @@ describe("App save entry", () => {
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
     await act(async () => {
       container
@@ -3531,7 +3691,7 @@ describe("App Markdown preview", () => {
     if (change === "tab") await act(async () => container.querySelector<HTMLButtonElement>(".new-tab-button")?.click());
     if (change === "mode") await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
     if (change === "external") { source = source.replace("original", "external"); await emitExternalChange({ documentId: "row-doc", kind: "content" }); }
-    if (change === "lock") await act(async () => container.querySelector<HTMLButtonElement>(".save-as-button")?.click());
+    if (change === "lock") await act(async () => dispatchSaveAsMenu());
     expect(container.querySelector(".wysiwyg-table-row-confirm")).toBeNull();
     await act(async () => oldConfirm?.click());
     if (change === "tab") await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>(".document-tab-select")).find((item) => item.textContent?.includes("rows.md"))?.click());
@@ -3602,7 +3762,7 @@ describe("App Markdown preview", () => {
       await emitExternalChange({ documentId: "table-doc", kind: "content" });
       await vi.waitFor(() => expect(container.querySelector<HTMLTextAreaElement>("tbody textarea")?.value).toBe("external"));
     }
-    if (change === "lock") await act(async () => container.querySelector<HTMLButtonElement>(".save-as-button")?.click());
+    if (change === "lock") await act(async () => dispatchSaveAsMenu());
     await act(async () => expect(old(initial.replace("old", "forbidden"))).toBe(false));
     expect(container.textContent).not.toContain("forbidden");
     if (change === "tab") {
@@ -6172,7 +6332,7 @@ describe("App bottom-right format settings", () => {
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
     expect(container.querySelector(".save-as-validation")?.textContent).toContain(
       "mixed line endings",
@@ -6202,7 +6362,7 @@ describe("App bottom-right format settings", () => {
         ?.click();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
     expect(
       container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-save")
@@ -6683,7 +6843,7 @@ describe("App Format", () => {
 
     // 另存为 notes.txt：活动文档身份（路径）改变，提示应被清除。
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
     const chooser = container.querySelector(".save-as-dialog");
     const fileName = chooser?.querySelector<HTMLInputElement>('input[type="text"]');
@@ -9211,7 +9371,7 @@ describe("App first-save suggested file name", () => {
 
     // 保存成功后 Save As 的初始名来自实际文件，不再使用临时建议。
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".save-as-button")?.click();
+      dispatchSaveAsMenu();
     });
     const saveAsInput = await vi.waitFor(() => {
       const input = container.querySelector<HTMLInputElement>(

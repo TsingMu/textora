@@ -352,6 +352,7 @@ function App() {
     tabId: string;
     documentId: string;
     saveAvailable: boolean;
+    saveAsAvailable: boolean;
   } | null>(null);
   const sessionRef = useRef(session);
   const tabSessionRef = useRef(tabSession);
@@ -1984,13 +1985,6 @@ function App() {
     }
   }
 
-  function handleSaveAsClick() {
-    if (isBusy(session)) {
-      return;
-    }
-    void openSaveAsPanel();
-  }
-
   function handleColumnSequenceClick() {
     editorRef.current?.fillColumnBlockSequence();
   }
@@ -2392,6 +2386,7 @@ function App() {
     closeConfirmPending;
   busyRef.current = busy;
   const canSave = !busy && canSaveDocument(session);
+  const canSaveAs = !busy && session.path !== null;
 
   useEffect(() => {
     let cancelled = false;
@@ -2433,6 +2428,13 @@ function App() {
               canSaveDocument(document)
             ) {
               handleSaveCommand(context.tabId, document);
+            } else if (
+              payload.command === "save-as" &&
+              context.saveAsAvailable &&
+              document.path !== null &&
+              !isBusy(document)
+            ) {
+              void openSaveAsPanel(context.tabId);
             }
           },
         );
@@ -2459,12 +2461,18 @@ function App() {
     const revision = ++editorMenuRevision;
     editorMenuContextRef.current = busy
       ? null
-      : { revision, tabId: menuTabId, documentId: menuDocumentId, saveAvailable: canSave };
-    void syncEditorMenu(revision, !busy, canSave).catch(() => {});
+      : {
+          revision,
+          tabId: menuTabId,
+          documentId: menuDocumentId,
+          saveAvailable: canSave,
+          saveAsAvailable: canSaveAs,
+        };
+    void syncEditorMenu(revision, !busy, canSave, canSaveAs).catch(() => {});
     return () => {
       editorMenuContextRef.current = null;
     };
-  }, [editorMenuArmed, busy, canSave, menuTabId, menuDocumentId]);
+  }, [editorMenuArmed, busy, canSave, canSaveAs, menuTabId, menuDocumentId]);
 
   // 恢复和现有模态结束后串行消费系统文件队列。revision 只表示“可能有新请求”；一次
   // drain 会读到队列为空，attempted 门禁避免 in-flight 状态自身触发空轮询循环。
@@ -2510,7 +2518,6 @@ function App() {
   const saveFileNameInvalid = invalidSaveFileName(saveAsPanel.fileName);
   const mixedSaveBlocked =
     session.lineEnding === "mixed" && !mixedLineEndingConfirmed;
-  const canSaveAs = session.path !== null && !busy;
   const canEdit = !editorLocked;
   // 有效语言统一驱动高亮、状态栏和格式专属能力：Untitled 采用用户选择的 Syntax，
   // 已保存标签始终按实际路径识别。
@@ -2710,15 +2717,6 @@ function App() {
             </span>
             <span>Textora</span>
           </div>
-          <button
-            type="button"
-            className="save-as-button"
-            onClick={handleSaveAsClick}
-            disabled={!canSaveAs}
-            aria-label="Save the current file to a new location"
-          >
-            Save As…
-          </button>
           <button
             type="button"
             className="column-sequence-button"

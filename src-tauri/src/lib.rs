@@ -33,9 +33,13 @@ const MAIN_WINDOW_LABEL: &str = "main";
 const FILE_MENU_ID: &str = "textora-file";
 const APP_OPEN_MENU_ID: &str = "textora-open";
 const APP_SAVE_MENU_ID: &str = "textora-save";
+const APP_SAVE_AS_MENU_ID: &str = "textora-save-as";
 const EDITOR_MENU_COMMAND_EVENT: &str = "textora-editor-menu-command";
-const FILE_MENU_COMMANDS: [(&str, &str); 2] =
-    [(APP_OPEN_MENU_ID, "open"), (APP_SAVE_MENU_ID, "save")];
+const FILE_MENU_COMMANDS: [(&str, &str); 3] = [
+    (APP_OPEN_MENU_ID, "open"),
+    (APP_SAVE_MENU_ID, "save"),
+    (APP_SAVE_AS_MENU_ID, "save-as"),
+];
 const APP_WORD_WRAP_MENU_ID: &str = "textora-word-wrap";
 const WORD_WRAP_CHANGED_EVENT: &str = "textora-word-wrap-changed";
 const APP_COLUMN_RULER_MENU_ID: &str = "textora-column-ruler";
@@ -140,12 +144,81 @@ struct ViewToggleChanged {
 }
 
 #[derive(Default)]
-struct EditorMenuRevision(AtomicU64);
+struct EditorMenuRevision {
+    revision: AtomicU64,
+    window_generation: AtomicU64,
+}
 
-#[derive(Clone, Serialize)]
+impl EditorMenuRevision {
+    /// 以当前已发布版本发出命令；版本 0（未武装或主窗口已销毁）时不出命令。
+    fn command(&self, command: &'static str) -> Option<EditorMenuCommand> {
+        let revision = self.revision.load(Ordering::Relaxed);
+        (revision != 0).then_some(EditorMenuCommand { command, revision })
+    }
+
+    fn should_apply(&self, revision: u64) -> bool {
+        revision > self.revision.load(Ordering::Relaxed)
+    }
+
+    fn publish(&self, revision: u64) {
+        self.revision.store(revision, Ordering::Relaxed);
+    }
+
+    fn reset(&self) {
+        self.window_generation.fetch_add(1, Ordering::Relaxed);
+        self.publish(0);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 struct EditorMenuCommand {
     command: &'static str,
     revision: u64,
+}
+
+/// 前端同步的三项可用性与版本，作为一个投影原子应用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EditorMenuProjection {
+    revision: u64,
+    open: bool,
+    save: bool,
+    save_as: bool,
+}
+
+/// 应用一个投影：不新于已发布版本的忽略；菜单项更新成功后才发布版本，使 `on_menu_event`
+/// 读到的版本与可用性始终属于同一投影。`set_enabled` 只承担菜单项副作用。
+fn apply_editor_menu_projection(
+    revision: &EditorMenuRevision,
+    window_generation: u64,
+    projection: EditorMenuProjection,
+    set_enabled: impl FnOnce(EditorMenuProjection) -> Result<(), String>,
+) -> Result<(), String> {
+    if window_generation != revision.window_generation.load(Ordering::Relaxed)
+        || !revision.should_apply(projection.revision)
+    {
+        return Ok(());
+    }
+    set_enabled(projection)?;
+    revision.publish(projection.revision);
+    Ok(())
+}
+
+fn set_file_menu_enabled(
+    app: &tauri::AppHandle,
+    projection: EditorMenuProjection,
+) -> Result<(), String> {
+    let open = file_menu_item(app, APP_OPEN_MENU_ID).ok_or("Open menu item is unavailable")?;
+    let save = file_menu_item(app, APP_SAVE_MENU_ID).ok_or("Save menu item is unavailable")?;
+    let save_as =
+        file_menu_item(app, APP_SAVE_AS_MENU_ID).ok_or("Save As menu item is unavailable")?;
+    open.set_enabled(projection.open)
+        .map_err(|error| error.to_string())?;
+    save.set_enabled(projection.save)
+        .map_err(|error| error.to_string())?;
+    save_as
+        .set_enabled(projection.save_as)
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn file_menu_item(app: &tauri::AppHandle, id: &str) -> Option<MenuItem<tauri::Wry>> {
@@ -158,26 +231,56 @@ fn file_menu_item(app: &tauri::AppHandle, id: &str) -> Option<MenuItem<tauri::Wr
     }
 }
 
-// 菜单状态与点击都在主线程处理；只应用当前 WebView 的较新投影。
+/// 原生菜单点击由事件循环异步送达 `on_menu_event`，而同步 IPC 命令在主线程直接运行：
+/// 投影若在此写入版本，先入队、后送达的点击会带上新版本并作用于新标签。投影只能作为
+/// 主线程任务排入与点击相同的 tao 事件队列，按入队顺序在点击之后应用。
+/// `run_on_main_thread` 在主线程会立即执行而非入队，因此先转到工作线程再投递。
 #[tauri::command]
 fn sync_editor_menu(
     app: tauri::AppHandle,
-    state: tauri::State<'_, EditorMenuRevision>,
     revision: u64,
     open_available: bool,
     save_available: bool,
-) -> Result<(), String> {
-    if revision <= state.0.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let open = file_menu_item(&app, APP_OPEN_MENU_ID).ok_or("Open menu item is unavailable")?;
-    let save = file_menu_item(&app, APP_SAVE_MENU_ID).ok_or("Save menu item is unavailable")?;
-    open.set_enabled(open_available)
-        .map_err(|error| error.to_string())?;
-    save.set_enabled(save_available)
-        .map_err(|error| error.to_string())?;
-    state.0.store(revision, Ordering::Relaxed);
-    Ok(())
+    save_as_available: bool,
+) {
+    let projection = EditorMenuProjection {
+        revision,
+        open: open_available,
+        save: save_available,
+        save_as: save_as_available,
+    };
+    let generation = app
+        .state::<EditorMenuRevision>()
+        .window_generation
+        .load(Ordering::Relaxed);
+    let dispatcher = app.clone();
+    queue_editor_menu_update(
+        move |update| dispatcher.run_on_main_thread(update),
+        move || {
+            if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
+                return;
+            }
+            if let Err(error) = apply_editor_menu_projection(
+                &app.state::<EditorMenuRevision>(),
+                generation,
+                projection,
+                |projection| set_file_menu_enabled(&app, projection),
+            ) {
+                eprintln!("Failed to update File menu: {error}");
+            }
+        },
+    );
+}
+
+fn queue_editor_menu_update<E: std::fmt::Display>(
+    dispatch: impl FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), E> + Send + 'static,
+    update: impl FnOnce() + Send + 'static,
+) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = dispatch(Box::new(update)) {
+            eprintln!("Failed to queue File menu update: {error}");
+        }
+    });
 }
 
 #[tauri::command]
@@ -335,6 +438,13 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
         false,
         Some("CmdOrCtrl+S"),
     )?;
+    let save_as_item = MenuItem::with_id(
+        app_handle,
+        APP_SAVE_AS_MENU_ID,
+        "Save As…",
+        false,
+        Some("CmdOrCtrl+Shift+S"),
+    )?;
     // 门禁：默认勾选但禁用，前端完成事件监听注册与偏好同步后经受限命令启用。
     let word_wrap_item = CheckMenuItem::with_id(
         app_handle,
@@ -418,6 +528,7 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
                 &[
                     &open_item,
                     &save_item,
+                    &save_as_item,
                     &PredefinedMenuItem::separator(app_handle)?,
                     &PredefinedMenuItem::close_window(app_handle, None)?,
                 ],
@@ -496,22 +607,15 @@ pub fn run() {
                 if !item.is_enabled().unwrap_or(false) {
                     return;
                 }
-                let revision = app_handle
-                    .state::<EditorMenuRevision>()
-                    .0
-                    .load(Ordering::Relaxed);
-                if revision == 0 {
+                let Some(payload) = app_handle.state::<EditorMenuRevision>().command(command)
+                else {
                     return;
-                }
+                };
                 #[cfg(target_os = "macos")]
                 if matches!(window.is_visible(), Ok(false)) {
                     show_main_window(app_handle);
                 }
-                let _ = window.emit_to(
-                    MAIN_WINDOW_LABEL,
-                    EDITOR_MENU_COMMAND_EVENT,
-                    EditorMenuCommand { command, revision },
-                );
+                let _ = window.emit_to(MAIN_WINDOW_LABEL, EDITOR_MENU_COMMAND_EVENT, payload);
             } else if matches!(id, APP_WORD_WRAP_MENU_ID | APP_COLUMN_RULER_MENU_ID) {
                 // macOS check item 点击时已先切换自身勾选；读取切换后的值单向通知前端。
                 let Some(item) = view_toggle_menu_item(app_handle, id) else {
@@ -606,10 +710,7 @@ pub fn run() {
                 event: tauri::WindowEvent::Destroyed,
                 ..
             } if label == MAIN_WINDOW_LABEL => {
-                app_handle
-                    .state::<EditorMenuRevision>()
-                    .0
-                    .store(0, Ordering::Relaxed);
+                app_handle.state::<EditorMenuRevision>().reset();
                 for (id, _) in FILE_MENU_COMMANDS {
                     if let Some(item) = file_menu_item(app_handle, id) {
                         let _ = item.set_enabled(false);
@@ -659,6 +760,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn health_check_identifies_the_document_core() {
@@ -687,6 +789,89 @@ mod tests {
             .store(true, Ordering::SeqCst);
         assert!(!should_guard_user_exit(&guard));
         assert!(should_guard_user_exit(&guard));
+    }
+
+    fn projection(revision: u64) -> EditorMenuProjection {
+        EditorMenuProjection {
+            revision,
+            open: true,
+            save: true,
+            save_as: true,
+        }
+    }
+
+    #[test]
+    fn queued_click_keeps_its_revision_when_a_newer_projection_is_published_first() {
+        use std::sync::{Arc, mpsc};
+        let revision = Arc::new(EditorMenuRevision::default());
+        apply_editor_menu_projection(&revision, 0, projection(1), |_| Ok(())).unwrap();
+
+        // Tauri's main-thread dispatcher runs inline on the UI thread and queues worker calls.
+        let ui_thread = std::thread::current().id();
+        let (sender, receiver) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let clicked = revision.clone();
+        sender
+            .send(Box::new(move || {
+                for command in ["save", "save-as"] {
+                    assert_eq!(clicked.command(command).unwrap().revision, 1);
+                }
+            }))
+            .unwrap();
+        let target = revision.clone();
+        queue_editor_menu_update(
+            move |update| {
+                if std::thread::current().id() == ui_thread {
+                    update();
+                    Ok(())
+                } else {
+                    sender.send(update)
+                }
+            },
+            move || {
+                apply_editor_menu_projection(&target, 0, projection(2), |_| Ok(())).unwrap();
+            },
+        );
+        // B requested its projection before the event loop delivered A's queued click.
+        for _ in 0..2 {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()();
+        }
+        assert_eq!(revision.command("save-as").unwrap().revision, 2);
+    }
+
+    #[test]
+    fn stale_or_failed_projection_does_not_publish_its_revision() {
+        let revision = EditorMenuRevision::default();
+        let applied = Mutex::new(Vec::new());
+        let record = |projection: EditorMenuProjection| -> Result<(), String> {
+            applied.lock().unwrap().push(projection);
+            Ok(())
+        };
+        apply_editor_menu_projection(&revision, 0, projection(2), record).unwrap();
+        apply_editor_menu_projection(&revision, 0, projection(1), record).unwrap();
+        assert_eq!(revision.command("save").unwrap().revision, 2);
+        assert_eq!(applied.lock().unwrap().len(), 1);
+
+        apply_editor_menu_projection(&revision, 0, projection(3), |_| {
+            Err("menu item is unavailable".to_owned())
+        })
+        .unwrap_err();
+        assert_eq!(revision.command("save").unwrap().revision, 2);
+    }
+
+    #[test]
+    fn disarmed_revision_emits_no_command() {
+        let revision = EditorMenuRevision::default();
+        assert!(revision.command("open").is_none());
+        apply_editor_menu_projection(&revision, 0, projection(1), |_| Ok(())).unwrap();
+        assert_eq!(revision.command("open").unwrap().command, "open");
+        revision.reset();
+        apply_editor_menu_projection(&revision, 0, projection(9), |_| panic!("destroyed window"))
+            .unwrap();
+        assert!(revision.command("save").is_none());
+        apply_editor_menu_projection(&revision, 1, projection(1), |_| Ok(())).unwrap();
+        assert_eq!(revision.command("save").unwrap().revision, 1);
     }
 
     #[test]
