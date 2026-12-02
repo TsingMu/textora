@@ -46,6 +46,7 @@ import {
   switchActiveTab,
   updateActiveDocument,
   updateDocumentByTabId,
+  type DocumentTab,
   type TabSessionState,
 } from "./tabSession";
 import {
@@ -143,6 +144,24 @@ function canSaveDocument(document: DocumentSession): boolean {
     !document.readOnly &&
     (document.path === null || document.isDirty)
   );
+}
+
+/// 原生 View 模式命令实际更新前复核目标：仍是活动标签、同一文档，且有效语言为 Markdown。
+function markdownViewTarget(
+  state: TabSessionState,
+  tabId: string,
+  documentId: string,
+): DocumentTab | undefined {
+  if (state.activeTabId !== tabId) return undefined;
+  const tab = state.tabs.find((item) => item.tabId === tabId);
+  if (tab === undefined || tab.document.id !== documentId) return undefined;
+  return effectiveDocumentLanguage(
+    tab.document.path,
+    tab.document.displayName,
+    tab.syntaxMode,
+  ) === "markdown"
+    ? tab
+    : undefined;
 }
 
 function importTauriEventApi(): Promise<typeof import("@tauri-apps/api/event")> {
@@ -353,6 +372,7 @@ function App() {
     documentId: string;
     saveAvailable: boolean;
     saveAsAvailable: boolean;
+    viewModeAvailable: boolean;
   } | null>(null);
   const sessionRef = useRef(session);
   const tabSessionRef = useRef(tabSession);
@@ -2156,29 +2176,21 @@ function App() {
     }
   }
 
-  function handleMarkdownPreviewToggle() {
+  function handleMarkdownPreviewToggle(tabId: string, documentId: string) {
     updateTabSession((current) => {
-      const tab = current.tabs.find((item) => item.tabId === current.activeTabId);
+      const tab = markdownViewTarget(current, tabId, documentId);
       if (tab === undefined) return current;
-      return setMarkdownPreviewOpen(
-        current,
-        tab.tabId,
-        !tab.markdownPreviewOpen,
-      );
+      return setMarkdownPreviewOpen(current, tab.tabId, !tab.markdownPreviewOpen);
     });
   }
 
-  function handleMarkdownWysiwygToggle() {
+  function handleMarkdownWysiwygToggle(tabId: string, documentId: string) {
     // 进入/退出 WYSIWYG 时光标上下文变化，清除可能残留的 Format 提示。
     setFormatNotice(null);
     updateTabSession((current) => {
-      const tab = current.tabs.find((item) => item.tabId === current.activeTabId);
+      const tab = markdownViewTarget(current, tabId, documentId);
       if (tab === undefined) return current;
-      return setMarkdownWysiwygOpen(
-        current,
-        tab.tabId,
-        !tab.markdownWysiwygOpen,
-      );
+      return setMarkdownWysiwygOpen(current, tab.tabId, !tab.markdownWysiwygOpen);
     });
   }
 
@@ -2435,6 +2447,16 @@ function App() {
               !isBusy(document)
             ) {
               void openSaveAsPanel(context.tabId);
+            } else if (
+              payload.command === "preview" &&
+              context.viewModeAvailable
+            ) {
+              handleMarkdownPreviewToggle(context.tabId, context.documentId);
+            } else if (
+              payload.command === "wysiwyg" &&
+              context.viewModeAvailable
+            ) {
+              handleMarkdownWysiwygToggle(context.tabId, context.documentId);
             }
           },
         );
@@ -2454,8 +2476,24 @@ function App() {
     };
   }, []);
 
+  // 有效语言统一驱动高亮、状态栏、格式专属能力和 View 模式菜单：Untitled 采用用户选择的
+  // Syntax，已保存标签始终按实际路径识别。
+  const activeLanguage = effectiveDocumentLanguage(
+    session.path,
+    session.displayName,
+    activeTab?.syntaxMode ?? "plain-text",
+  );
+  const markdownPreviewOpen = activeTab?.markdownPreviewOpen ?? false;
+  const markdownWysiwygOpen = activeTab?.markdownWysiwygOpen ?? false;
   const menuTabId = tabSession.activeTabId;
   const menuDocumentId = session.id;
+  // View > Preview / WYSIWYG 跟随活动标签：仅 Markdown 可用，勾选互斥且与窗口内实际视图
+  // 一致；不可用（非 Markdown、锁定）时两项禁用且不勾选。语言、可用性或任一勾选变化
+  // 都发布新版本，使排队中的旧点击失效。
+  const menuViewModeAvailable = activeLanguage === "markdown" && !busy;
+  const menuPreviewChecked =
+    menuViewModeAvailable && markdownPreviewOpen && !markdownWysiwygOpen;
+  const menuWysiwygChecked = menuViewModeAvailable && markdownWysiwygOpen;
   useLayoutEffect(() => {
     if (!editorMenuArmed) return;
     const revision = ++editorMenuRevision;
@@ -2467,12 +2505,27 @@ function App() {
           documentId: menuDocumentId,
           saveAvailable: canSave,
           saveAsAvailable: canSaveAs,
+          viewModeAvailable: menuViewModeAvailable,
         };
-    void syncEditorMenu(revision, !busy, canSave, canSaveAs).catch(() => {});
+    void syncEditorMenu(revision, !busy, canSave, canSaveAs, {
+      available: menuViewModeAvailable,
+      previewChecked: menuPreviewChecked,
+      wysiwygChecked: menuWysiwygChecked,
+    }).catch(() => {});
     return () => {
       editorMenuContextRef.current = null;
     };
-  }, [editorMenuArmed, busy, canSave, canSaveAs, menuTabId, menuDocumentId]);
+  }, [
+    editorMenuArmed,
+    busy,
+    canSave,
+    canSaveAs,
+    menuTabId,
+    menuDocumentId,
+    menuViewModeAvailable,
+    menuPreviewChecked,
+    menuWysiwygChecked,
+  ]);
 
   // 恢复和现有模态结束后串行消费系统文件队列。revision 只表示“可能有新请求”；一次
   // drain 会读到队列为空，attempted 门禁避免 in-flight 状态自身触发空轮询循环。
@@ -2519,15 +2572,6 @@ function App() {
   const mixedSaveBlocked =
     session.lineEnding === "mixed" && !mixedLineEndingConfirmed;
   const canEdit = !editorLocked;
-  // 有效语言统一驱动高亮、状态栏和格式专属能力：Untitled 采用用户选择的 Syntax，
-  // 已保存标签始终按实际路径识别。
-  const activeLanguage = effectiveDocumentLanguage(
-    session.path,
-    session.displayName,
-    activeTab?.syntaxMode ?? "plain-text",
-  );
-  const markdownPreviewOpen = activeTab?.markdownPreviewOpen ?? false;
-  const markdownWysiwygOpen = activeTab?.markdownWysiwygOpen ?? false;
   const markdownWysiwygVisible =
     activeLanguage === "markdown" && markdownWysiwygOpen;
   const markdownPreviewVisible =
@@ -2729,38 +2773,6 @@ function App() {
           </button>
           {activeLanguage === "markdown" && (
             <>
-              <button
-                type="button"
-                className={`preview-toggle markdown-preview-toggle ${
-                  markdownPreviewOpen && !markdownWysiwygOpen ? "is-active" : ""
-                }`}
-                onClick={handleMarkdownPreviewToggle}
-                disabled={busy}
-                aria-pressed={markdownPreviewOpen && !markdownWysiwygOpen}
-                aria-label={
-                  markdownPreviewOpen && !markdownWysiwygOpen
-                    ? "Hide Markdown preview"
-                    : "Show Markdown preview"
-                }
-              >
-                Preview
-              </button>
-              <button
-                type="button"
-                className={`preview-toggle markdown-wysiwyg-toggle ${
-                  markdownWysiwygOpen ? "is-active" : ""
-                }`}
-                onClick={handleMarkdownWysiwygToggle}
-                disabled={busy}
-                aria-pressed={markdownWysiwygOpen}
-                aria-label={
-                  markdownWysiwygOpen
-                    ? "Hide Markdown WYSIWYG editor"
-                    : "Show Markdown WYSIWYG editor"
-                }
-              >
-                WYSIWYG
-              </button>
               <select className="preview-toggle markdown-export-select" value="" disabled={busy}
                 aria-label="Export Markdown preview" onChange={(event) => {
                   const format = event.currentTarget.value;

@@ -57,6 +57,7 @@ const tauriEventMock = vi.hoisted(() => ({
     openAvailable: false,
     saveAvailable: false,
     saveAsAvailable: false,
+    viewMode: { available: false, previewChecked: false, wysiwygChecked: false },
   },
   unlisten: vi.fn(),
 }));
@@ -357,6 +358,28 @@ function dispatchSaveAsMenu(revision = tauriEventMock.editorMenu.revision) {
   tauriEventMock.editorMenuHandler?.({ command: "save-as", revision });
 }
 
+function dispatchPreviewMenu(revision = tauriEventMock.editorMenu.revision) {
+  expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
+  tauriEventMock.editorMenuHandler?.({ command: "preview", revision });
+}
+
+function dispatchWysiwygMenu(revision = tauriEventMock.editorMenu.revision) {
+  expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
+  tauriEventMock.editorMenuHandler?.({ command: "wysiwyg", revision });
+}
+
+async function clickPreviewMenu() {
+  await act(async () => {
+    dispatchPreviewMenu();
+  });
+}
+
+async function clickWysiwygMenu() {
+  await act(async () => {
+    dispatchWysiwygMenu();
+  });
+}
+
 function resetTauriWindowMock() {
   tauriWindowMock.focusHandler = undefined;
   tauriWindowMock.closeHandler = undefined;
@@ -378,6 +401,7 @@ function resetTauriWindowMock() {
     openAvailable: false,
     saveAvailable: false,
     saveAsAvailable: false,
+    viewMode: { available: false, previewChecked: false, wysiwygChecked: false },
   };
   tauriEventMock.unlisten.mockReset();
 }
@@ -1743,7 +1767,11 @@ describe("App tab session", () => {
 
     expect(tabTitles()).toEqual(["Untitled", "diagram.mmd"]);
     expect(container.querySelector(".statusbar-language")?.textContent).toBe("Mermaid");
-    expect(container.querySelector(".markdown-preview-toggle")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: false,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
     expect(
       container
         .querySelector<HTMLButtonElement>(".mermaid-preview-toggle")
@@ -3366,11 +3394,10 @@ describe("App Markdown preview", () => {
     container.remove();
   });
 
-  it("does not show the Preview toggle for non-Markdown documents", async () => {
+  it("keeps the View mode items disabled for non-Markdown documents", async () => {
     await act(async () => root.render(<App />));
 
-    expect(container.querySelector(".markdown-preview-toggle")).toBeNull();
-    expect(container.querySelector(".markdown-wysiwyg-toggle")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
 
     await act(async () => {
       dispatchOpenMenu();
@@ -3381,9 +3408,16 @@ describe("App Markdown preview", () => {
         "Plain Text",
       );
     });
-    expect(container.querySelector(".markdown-preview-toggle")).toBeNull();
-    expect(container.querySelector(".markdown-wysiwyg-toggle")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: false,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+    // 菜单变灰前迟到或重复的点击仍会到达前端：React 门禁不得为非 Markdown 打开视图。
+    await clickPreviewMenu();
+    await clickWysiwygMenu();
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+    expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
   });
 
   async function openTableMenu(target: Element | null = document.activeElement) {
@@ -3416,7 +3450,7 @@ describe("App Markdown preview", () => {
     });
     await act(async () => root.render(<App />));
     await act(async () => dispatchOpenMenu());
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     await act(async () => container.querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="1"] textarea')?.focus());
     await pressTableAction("Delete data row 1");
     expect(container.querySelector(".wysiwyg-table-row-confirm")).not.toBeNull();
@@ -3429,7 +3463,7 @@ describe("App Markdown preview", () => {
     expect(tauriEventMock.editorMenu.saveAvailable).toBe(true);
     await act(async () => dispatchSaveMenu());
     expect(saved).toBe(original.replace("| one | 一 |\n", ""));
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
+    await clickPreviewMenu();
     expect(container.querySelectorAll(".markdown-preview-content tbody tr")).toHaveLength(1);
     const editable = container.querySelector<HTMLElement>(".cm-content");
     expect(editable ? EditorView.findFromDOM(editable)?.state.doc.toString() : null).toBe(saved);
@@ -3449,7 +3483,7 @@ describe("App Markdown preview", () => {
     });
     await act(async () => root.render(<App />));
     await act(async () => dispatchOpenMenu());
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     await act(async () => container.querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="1"] textarea')?.focus());
     await pressTableAction("Delete column 2");
     expect(container.querySelector(".wysiwyg-table-column-confirm")).not.toBeNull();
@@ -3465,7 +3499,7 @@ describe("App Markdown preview", () => {
     expect(tauriEventMock.editorMenu.saveAvailable).toBe(true);
     await act(async () => dispatchSaveMenu());
     expect(saved).toBe(original.replace(tableBody, "| H |\n| :---: |\n| one |\n| two |"));
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
+    await clickPreviewMenu();
     expect(container.querySelectorAll(".markdown-preview-content tbody td")).toHaveLength(2);
     const editable = container.querySelector<HTMLElement>(".cm-content");
     expect(editable ? EditorView.findFromDOM(editable)?.state.doc.toString() : null).toBe(saved);
@@ -3507,7 +3541,7 @@ describe("App Markdown preview", () => {
     };
     await act(async () => root.render(<App />));
     await act(async () => dispatchOpenMenu());
-    await click(".markdown-wysiwyg-toggle");
+    await clickWysiwygMenu();
     await click('[aria-label="Insert table after block 1"]');
     expect(tauriEventMock.editorMenu.saveAvailable).toBe(false);
     await click('.wysiwyg-insert-table-form [type="submit"]');
@@ -3525,7 +3559,7 @@ describe("App Markdown preview", () => {
     expect(source).toBe(
       "# Before\n\n|  Name|  |  |\n| --- | --- | --- |\n|  |  |  |\n\nAfter",
     );
-    await click(".markdown-preview-toggle");
+    await clickPreviewMenu();
     expect(
       container.querySelector(".markdown-preview-content th")?.textContent,
     ).toBe("Name");
@@ -3547,7 +3581,7 @@ describe("App Markdown preview", () => {
     });
     await act(async () => root.render(<App />));
     await act(async () => dispatchOpenMenu());
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     await act(async () => container.querySelector<HTMLTextAreaElement>('[data-table-row="0"][data-table-column="1"] textarea')?.focus());
     const menu = await openTableMenu();
     expect(menu?.querySelector('[role="menuitemradio"][aria-label="Set column 2 alignment to default"]')?.getAttribute("aria-checked")).toBe("true");
@@ -3556,7 +3590,7 @@ describe("App Markdown preview", () => {
     expect(container.querySelectorAll<HTMLElement>("thead th")[1].style.textAlign).toBe("right");
     await act(async () => dispatchSaveMenu());
     expect(saved).toBe(original.replace("| :---: | --- |", "| :---: | ---: |"));
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
+    await clickPreviewMenu();
     expect(container.querySelectorAll(".markdown-preview-content th")[1].getAttribute("style")).toBe("text-align: right");
     const editable = container.querySelector<HTMLElement>(".cm-content");
     expect(editable ? EditorView.findFromDOM(editable)?.state.doc.toString() : null).toBe(saved);
@@ -3599,7 +3633,7 @@ describe("App Markdown preview", () => {
 
     await act(async () => root.render(<App />));
     await act(async () => dispatchOpenMenu());
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     expect(container.querySelectorAll(".markdown-wysiwyg-editor table")).toHaveLength(2);
 
     const field = cellField(1, 0);
@@ -3618,14 +3652,14 @@ describe("App Markdown preview", () => {
     expect(container.querySelector<HTMLTextAreaElement>('[data-table-row="-1"][data-table-column="2"] textarea')?.value).toBe("备注");
     expect(cellField(1, 0).value).toBe("中|文");
 
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
+    await clickPreviewMenu();
     const previewTables = container.querySelectorAll(".markdown-preview-content table");
     expect(previewTables).toHaveLength(2);
     expect(previewTables[0].querySelectorAll("th")).toHaveLength(4);
     expect(previewTables[0].querySelectorAll("tbody tr")).toHaveLength(3);
     expect(previewTables[0].querySelectorAll<HTMLElement>("th")[3].getAttribute("style")).toBe("text-align: center");
     expect(previewTables[0].querySelector("tbody code")?.textContent).toBe("a|b.kt");
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     expect(container.querySelector<HTMLTextAreaElement>('[data-table-row="2"][data-table-column="0"] textarea')?.value).toBe("");
 
     await act(async () => dispatchSaveMenu());
@@ -3638,7 +3672,7 @@ describe("App Markdown preview", () => {
     root = createRoot(container);
     await act(async () => root.render(<App />));
     await act(async () => dispatchOpenMenu());
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     expect(container.querySelectorAll("table")[0]?.querySelectorAll("thead th")).toHaveLength(4);
     expect(container.querySelectorAll("table")[0]?.querySelectorAll("tbody tr")).toHaveLength(3);
     expect(tauriEventMock.editorMenu.saveAvailable).toBe(false);
@@ -3653,7 +3687,7 @@ describe("App Markdown preview", () => {
     await act(async () => dispatchSaveMenu());
     expect(saved).toBe(savedOnce.replace("tail 段落", "tail 段落 edited"));
 
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     const editable = container.querySelector<HTMLElement>(".cm-content");
     expect(editable ? EditorView.findFromDOM(editable)?.state.doc.toString() : null).toBe(saved);
   });
@@ -3674,7 +3708,7 @@ describe("App Markdown preview", () => {
     });
     await act(async () => root.render(<App />));
     await act(async () => dispatchOpenMenu());
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     if (change === "readOnly") {
       expect(await openTableMenu(container.querySelector("tbody td"))).toBeNull();
       expect(container.querySelector(".wysiwyg-table-row-confirm")).toBeNull();
@@ -3689,13 +3723,13 @@ describe("App Markdown preview", () => {
     const oldConfirm = container.querySelector<HTMLButtonElement>(".wysiwyg-table-row-confirm button");
     expect(!!oldConfirm).toBe(confirmOpen);
     if (change === "tab") await act(async () => container.querySelector<HTMLButtonElement>(".new-tab-button")?.click());
-    if (change === "mode") await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
+    if (change === "mode") await clickPreviewMenu();
     if (change === "external") { source = source.replace("original", "external"); await emitExternalChange({ documentId: "row-doc", kind: "content" }); }
     if (change === "lock") await act(async () => dispatchSaveAsMenu());
     expect(container.querySelector(".wysiwyg-table-row-confirm")).toBeNull();
     await act(async () => oldConfirm?.click());
     if (change === "tab") await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>(".document-tab-select")).find((item) => item.textContent?.includes("rows.md"))?.click());
-    if (change === "mode") await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    if (change === "mode") await clickWysiwygMenu();
     if (change === "lock") await act(async () => container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-cancel")?.click());
     await act(async () => { oldConfirm?.click(); staleDelete.click(); });
     expect(document.querySelector(".wysiwyg-table-menu")).toBeNull();
@@ -3718,7 +3752,7 @@ describe("App Markdown preview", () => {
     });
     await act(async () => root.render(<App />));
     await act(async () => dispatchOpenMenu());
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     const field = container.querySelector<HTMLTextAreaElement>("tbody textarea")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "中文|路径");
@@ -3730,7 +3764,7 @@ describe("App Markdown preview", () => {
     expect(container.querySelector<HTMLTextAreaElement>("tbody textarea")?.disabled).toBe(true);
     await act(async () => finishSave?.());
     expect(container.querySelector<HTMLTextAreaElement>("tbody textarea")?.disabled).toBe(false);
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
+    await clickPreviewMenu();
     expect(container.querySelector(".markdown-preview-content strong")?.textContent).toBe("中文|路径");
   });
 
@@ -3752,11 +3786,11 @@ describe("App Markdown preview", () => {
     });
     await act(async () => root.render(<App />));
     await act(async () => dispatchOpenMenu());
-    await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    await clickWysiwygMenu();
     const old = captured!;
     expect(old).toBeTypeOf("function");
     if (change === "tab") await act(async () => container.querySelector<HTMLButtonElement>(".new-tab-button")?.click());
-    if (change === "mode") await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
+    if (change === "mode") await clickPreviewMenu();
     if (change === "external") {
       content = initial.replace("old", "external");
       await emitExternalChange({ documentId: "table-doc", kind: "content" });
@@ -3768,7 +3802,7 @@ describe("App Markdown preview", () => {
     if (change === "tab") {
       await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>(".document-tab-select")).find((el) => el.textContent?.includes("table.md"))?.click());
     }
-    if (change === "mode") await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+    if (change === "mode") await clickWysiwygMenu();
     if (change === "lock") await act(async () => container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-cancel")?.click());
     // Returning to the identical tab/source or unlocking must not revive a stale callback.
     await act(async () => expect(old(initial.replace("old", "forbidden-again"))).toBe(false));
@@ -3792,10 +3826,10 @@ describe("App Markdown preview", () => {
     await act(async () => dispatchOpenMenu());
     await vi.waitFor(() => expect(container.querySelector(".statusbar-language")?.textContent).toBe("Markdown"));
     for (let i = 0; i < 2; i += 1) {
-      await act(async () => container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click());
+      await clickWysiwygMenu();
       expect(container.querySelectorAll(".markdown-wysiwyg-editor table")).toHaveLength(1);
       expect(container.querySelector('table [contenteditable="plaintext-only"]')).toBeNull();
-      await act(async () => container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click());
+      await clickPreviewMenu();
       expect(container.querySelectorAll(".markdown-preview-content table")).toHaveLength(1);
       expect(container.querySelector(".markdown-preview-content td")?.textContent).toBe("app/src/文件.kt");
       const editable = container.querySelector<HTMLElement>(".cm-content");
@@ -3838,36 +3872,42 @@ describe("App Markdown preview", () => {
         "Markdown",
       );
     });
-    expect(container.querySelector(".markdown-wysiwyg-toggle")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: true,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+    expect(container.querySelector(".markdown-preview-toggle")).toBeNull();
+    expect(container.querySelector(".markdown-wysiwyg-toggle")).toBeNull();
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
 
     expect(container.querySelector(".markdown-wysiwyg-editor")).not.toBeNull();
     expect(container.querySelector(".editor-source-pane")).toBeNull();
-    expect(
-      container
-        .querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")
-        ?.getAttribute("aria-pressed"),
-    ).toBe("true");
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: true,
+      previewChecked: false,
+      wysiwygChecked: true,
+    });
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
 
     expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
     expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
-    expect(
-      container
-        .querySelector<HTMLButtonElement>(".markdown-preview-toggle")
-        ?.getAttribute("aria-pressed"),
-    ).toBe("true");
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: true,
+      previewChecked: true,
+      wysiwygChecked: false,
+    });
 
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".new-tab-button")?.click();
     });
-    expect(container.querySelector(".markdown-wysiwyg-toggle")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
 
     const markdownTab = Array.from(
       container.querySelectorAll<HTMLButtonElement>(".document-tab-select"),
@@ -3878,6 +3918,285 @@ describe("App Markdown preview", () => {
 
     expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
     expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
+  });
+
+  /** 按打开顺序排队返回描述符；`read_document_content` 按文档 id 返回对应内容。 */
+  function queueDocuments(
+    documents: {
+      id: string;
+      path: string;
+      displayName: string;
+      content: string;
+      readOnly?: boolean;
+    }[],
+  ) {
+    const descriptorOf = (doc: (typeof documents)[number]) => ({
+      id: doc.id,
+      path: doc.path,
+      displayName: doc.displayName,
+      byteCount: doc.content.length,
+      encoding: { utf8: { bom: false } },
+      lineEnding: "lf",
+      fingerprint: { sizeBytes: doc.content.length, sha256: doc.id },
+      readOnly: doc.readOnly ?? false,
+    });
+    const pending = [...documents];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "health_check") {
+        return { service: "document-core", version: "0.1.0" };
+      }
+      if (cmd === "select_and_open_document") {
+        const doc = pending.shift();
+        if (!doc) throw new Error("no queued document");
+        return descriptorOf(doc);
+      }
+      if (cmd === "read_document_content") {
+        const doc = documents.find((item) => item.id === (args as { id: string }).id);
+        return new TextEncoder().encode(doc?.content ?? "").buffer;
+      }
+      throw new Error(`unexpected invoke ${cmd}`);
+    });
+    return descriptorOf;
+  }
+
+  function sourceText(): string {
+    const editable = container.querySelector<HTMLElement>(".cm-content");
+    return editable
+      ? EditorView.findFromDOM(editable)?.state.doc.toString() ?? ""
+      : "";
+  }
+
+  async function selectTab(name: string) {
+    const tab = [
+      ...container.querySelectorAll<HTMLButtonElement>(".document-tab-select"),
+    ].find((button) => button.textContent?.includes(name));
+    if (!tab) throw new Error(`missing tab ${name}`);
+    await act(async () => tab.click());
+  }
+
+  async function openQueuedDocument(displayName: string) {
+    await act(async () => dispatchOpenMenu());
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector(".document-tab.is-active")?.textContent,
+      ).toContain(displayName);
+    });
+  }
+
+  async function emitSyntaxMode(mode: string) {
+    await vi.waitFor(() => {
+      expect(tauriEventMock.syntaxModeHandler).toBeTypeOf("function");
+    });
+    await act(async () => {
+      tauriEventMock.syntaxModeHandler?.({ mode });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  it("returns to the single source pane when the checked view mode item is chosen again", async () => {
+    queueDocuments([
+      { id: "md-toggle", path: "/tmp/toggle.md", displayName: "toggle.md", content: "# Title\n\nBody" },
+    ]);
+    await act(async () => root.render(<App />));
+    await openQueuedDocument("toggle.md");
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: true,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+    expect(container.querySelector(".editor-source-pane")).not.toBeNull();
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+    expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
+
+    const editor = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => {
+      editor.dispatch({
+        changes: { from: 0, to: editor.state.doc.length, insert: "# Draft\n\n- unsaved" },
+      });
+    });
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+
+    await clickPreviewMenu();
+    expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
+    expect(container.querySelector(".editor-source-pane")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
+    await clickPreviewMenu();
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+    expect(container.querySelector(".editor-source-pane")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: true,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+
+    await clickWysiwygMenu();
+    expect(container.querySelector(".markdown-wysiwyg-editor")).not.toBeNull();
+    expect(container.querySelector(".editor-source-pane")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: true,
+      previewChecked: false,
+      wysiwygChecked: true,
+    });
+    await clickWysiwygMenu();
+    expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
+    expect(container.querySelector(".editor-source-pane")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: true,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+
+    // 模式切换不触碰源码、未保存编辑和脏状态。
+    expect(sourceText()).toBe("# Draft\n\n- unsaved");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+  });
+
+  it("keeps each Markdown tab's view mode and disables the items for plain text and Mermaid tabs", async () => {
+    queueDocuments([
+      { id: "md-a", path: "/tmp/a.md", displayName: "a.md", content: "# A" },
+      { id: "md-b", path: "/tmp/b.md", displayName: "b.md", content: "# B" },
+      { id: "plain-c", path: "/tmp/c.txt", displayName: "c.txt", content: "plain" },
+      { id: "mmd-d", path: "/tmp/d.mmd", displayName: "d.mmd", content: "graph TD\n  A --> B" },
+    ]);
+    await act(async () => root.render(<App />));
+    await openQueuedDocument("a.md");
+    await clickPreviewMenu();
+    expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
+
+    await openQueuedDocument("b.md");
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: true,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+    await clickWysiwygMenu();
+    expect(container.querySelector(".markdown-wysiwyg-editor")).not.toBeNull();
+
+    await selectTab("a.md");
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
+    expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
+    expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
+
+    await openQueuedDocument("c.txt");
+    expect(container.querySelector(".statusbar-language")?.textContent).toBe("Plain Text");
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: false,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+
+    await openQueuedDocument("d.mmd");
+    await vi.waitFor(() => {
+      expect(container.querySelector(".statusbar-language")?.textContent).toBe("Mermaid");
+    });
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: false,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+    expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
+    // 独立 Mermaid 预览按钮仍可用；接入 View > Preview 由 T07-05 承接。
+    const mermaidToggle = container.querySelector<HTMLButtonElement>(".mermaid-preview-toggle");
+    expect(mermaidToggle).not.toBeNull();
+    await act(async () => mermaidToggle?.click());
+    expect(container.querySelector(".mermaid-preview-pane")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
+
+    await selectTab("b.md");
+    expect(tauriEventMock.editorMenu.viewMode.wysiwygChecked).toBe(true);
+    expect(container.querySelector(".markdown-wysiwyg-editor")).not.toBeNull();
+  });
+
+  it("ignores stale, cross-tab and locked view mode commands", async () => {
+    const descriptorOf = queueDocuments([
+      { id: "md-lock-a", path: "/tmp/lock-a.md", displayName: "lock-a.md", content: "# A" },
+      { id: "md-lock-b", path: "/tmp/lock-b.md", displayName: "lock-b.md", content: "# B" },
+    ]);
+    let finishSave: ((value: unknown) => void) | undefined;
+    const pendingSave = new Promise<unknown>((resolve) => {
+      finishSave = resolve;
+    });
+    const queued = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, ...args: unknown[]) =>
+      command === "save_document"
+        ? pendingSave
+        : (queued as (command: string, ...args: unknown[]) => Promise<unknown>)(command, ...args),
+    );
+    await act(async () => root.render(<App />));
+    await openQueuedDocument("lock-a.md");
+    const revisionA = tauriEventMock.editorMenu.revision;
+
+    await openQueuedDocument("lock-b.md");
+    // 切到 B 后，A 的旧版本点击既不作用于 B，也不回头改动 A。
+    await act(async () => dispatchPreviewMenu(revisionA));
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(false);
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+    await selectTab("lock-a.md");
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(false);
+    await selectTab("lock-b.md");
+
+    // 保存期间锁定：两项禁用且不勾选，当前版本的点击也不改变模式。
+    const editor = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => {
+      editor.dispatch({
+        changes: { from: 0, to: editor.state.doc.length, insert: "# B edited" },
+      });
+    });
+    await act(async () => dispatchSaveMenu());
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: false,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+    await clickPreviewMenu();
+    await clickWysiwygMenu();
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+    expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
+
+    await act(async () =>
+      finishSave?.({
+        ...descriptorOf({
+          id: "md-lock-b",
+          path: "/tmp/lock-b.md",
+          displayName: "lock-b.md",
+          content: "# B edited",
+        }),
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
+    });
+    expect(tauriEventMock.editorMenu.viewMode.wysiwygChecked).toBe(false);
+    expect(sourceText()).toBe("# B edited");
+  });
+
+  it("republishes the menu revision when Untitled enters or leaves Markdown through Syntax", async () => {
+    await act(async () => root.render(<App />));
+    const plainRevision = tauriEventMock.editorMenu.revision;
+    await emitSyntaxMode("markdown");
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
+    expect(tauriEventMock.editorMenu.revision).toBeGreaterThan(plainRevision);
+    const markdownRevision = tauriEventMock.editorMenu.revision;
+
+    await emitSyntaxMode("mermaid");
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: false,
+      previewChecked: false,
+      wysiwygChecked: false,
+    });
+    expect(tauriEventMock.editorMenu.revision).toBeGreaterThan(markdownRevision);
+    await act(async () => dispatchPreviewMenu(markdownRevision));
+    await clickPreviewMenu();
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+
+    await emitSyntaxMode("markdown");
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
   });
 
   it("syncs the preview to the editor scroll when Markdown preview is visible", async () => {
@@ -3915,7 +4234,7 @@ describe("App Markdown preview", () => {
         dispatchOpenMenu();
       });
       await act(async () => {
-        container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+        dispatchPreviewMenu();
       });
       const previewContent = container.querySelector<HTMLElement>(
         ".markdown-preview-content",
@@ -4025,7 +4344,7 @@ describe("App Markdown preview", () => {
         dispatchOpenMenu();
       });
       await act(async () => {
-        container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+        dispatchPreviewMenu();
       });
       const pane = container.querySelector<HTMLElement>(".markdown-preview-pane");
       expect(pane).not.toBeNull();
@@ -4124,7 +4443,7 @@ describe("App Markdown preview", () => {
     });
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
 
     const headingText = container.querySelector(
@@ -4174,7 +4493,7 @@ describe("App Markdown preview", () => {
     });
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
 
     expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
@@ -4243,7 +4562,7 @@ describe("App Markdown preview", () => {
     });
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
 
     const bold = container.querySelector(
@@ -4308,9 +4627,12 @@ describe("App Markdown preview", () => {
         "Markdown",
       );
     });
+    // 只读不限制查看：两项可用且可切换，保存保持不可用。
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
+    expect(tauriEventMock.editorMenu.saveAvailable).toBe(false);
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
 
     expect(
@@ -4321,6 +4643,15 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".readonly-badge")?.textContent).toBe(
       "Read-only",
     );
+    expect(tauriEventMock.editorMenu.viewMode.wysiwygChecked).toBe(true);
+
+    await clickPreviewMenu();
+    expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
+    expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
+    expect(container.querySelector(".readonly-badge")?.textContent).toBe(
+      "Read-only",
+    );
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
   });
 
   it("opens a per-tab Markdown split preview and updates it from source edits", async () => {
@@ -4358,17 +4689,15 @@ describe("App Markdown preview", () => {
         "Markdown",
       );
     });
-    const toggle = container.querySelector<HTMLButtonElement>(
-      ".markdown-preview-toggle",
-    );
-    expect(toggle).not.toBeNull();
-    expect(toggle?.getAttribute("aria-pressed")).toBe("false");
-
-    await act(async () => {
-      toggle?.click();
+    expect(tauriEventMock.editorMenu.viewMode).toEqual({
+      available: true,
+      previewChecked: false,
+      wysiwygChecked: false,
     });
 
-    expect(toggle?.getAttribute("aria-pressed")).toBe("true");
+    await clickPreviewMenu();
+
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
     expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
     expect(container.querySelector(".markdown-preview-content")?.innerHTML).toContain(
       "<h1>Title</h1>",
@@ -4414,7 +4743,7 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".statusbar-language")?.textContent).toBe(
       "Plain Text",
     );
-    expect(container.querySelector(".markdown-preview-toggle")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
 
     const markdownTab = Array.from(
@@ -4427,11 +4756,7 @@ describe("App Markdown preview", () => {
     expect(container.querySelector(".statusbar-language")?.textContent).toBe(
       "Markdown",
     );
-    expect(
-      container
-        .querySelector<HTMLButtonElement>(".markdown-preview-toggle")
-        ?.getAttribute("aria-pressed"),
-    ).toBe("true");
+    expect(tauriEventMock.editorMenu.viewMode.previewChecked).toBe(true);
     expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
   });
 
@@ -4474,7 +4799,7 @@ const kept = true;
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
 
     expect(container.querySelector(".markdown-mermaid-preview")).not.toBeNull();
@@ -4521,7 +4846,7 @@ const kept = true;
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
 
     await vi.waitFor(() => {
@@ -4590,7 +4915,7 @@ const answer = 42;
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     await vi.waitFor(() => {
       expect(container.querySelector(".markdown-mermaid-preview")?.innerHTML).toContain(
@@ -6535,7 +6860,7 @@ describe("App Format", () => {
     await openMarkdown("# title\n");
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
     expect(container.querySelector(".format-fence-button")).toBeNull();
     expect(container.querySelector('[aria-label="Markdown WYSIWYG editor"]')).not.toBeNull();
@@ -6643,7 +6968,7 @@ describe("App Format", () => {
     expect(container.querySelector(".notice-format-fence")).not.toBeNull();
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
     expect(container.querySelector(".notice-format-fence")).toBeNull();
   });
@@ -8151,7 +8476,7 @@ describe("App word wrap preference", () => {
     });
     // Preview 模式下仍可切换偏好：左侧源码区立即生效。
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
     expect(hasLineWrapping()).toBe(true);
@@ -8160,7 +8485,7 @@ describe("App word wrap preference", () => {
     expect(hasLineWrapping()).toBe(false);
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
     expect(hasLineWrapping()).toBe(false);
@@ -8337,12 +8662,12 @@ describe("App cursor position in the status bar", () => {
     expect(positionText()).toBe("Ln 1, Col 1");
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
     expect(positionText()).toBeNull();
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
     expect(positionText()).toBe("Ln 1, Col 1");
   });
@@ -8383,7 +8708,7 @@ describe("App cursor position in the status bar", () => {
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     // Preview 左侧源码区仍存在：位置继续显示，并跟随光标移动。
     const editorHost = container.querySelector<HTMLElement>(".cm-editor")!;
@@ -8516,13 +8841,13 @@ describe("App column ruler", () => {
     });
     // Markdown Preview 左侧源码区仍显示标尺。
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     expect(ruler()).not.toBeNull();
 
     // WYSIWYG 没有源码编辑器：标尺隐藏。
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
     expect(ruler()).toBeNull();
 
@@ -8530,7 +8855,7 @@ describe("App column ruler", () => {
     await emitColumnRuler(false);
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
     expect(ruler()).toBeNull();
     expect(container.querySelector(".statusbar-position")).not.toBeNull();
@@ -8806,7 +9131,7 @@ describe("App syntax mode menu", () => {
     const source = "1. 搭建环境\n2. 删除项\n3. 归档日志\n4. 收集统计";
     await act(async () => {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: source } });
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     await act(async () => {
       view.dispatch({ changes: { from: source.indexOf("2."), to: source.indexOf("3.") },
@@ -8816,7 +9141,7 @@ describe("App syntax mode menu", () => {
     expect(Array.from(container.querySelectorAll(".markdown-preview-content ol li"), (li) => li.textContent))
       .toEqual(["搭建环境", "归档日志", "收集统计"]);
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     expect(view.state.doc.toString()).toBe("1. 搭建环境\n2. 归档日志\n3. 收集统计");
   });
@@ -8825,7 +9150,7 @@ describe("App syntax mode menu", () => {
     await act(async () => root.render(<App />));
     await emitSyntaxMode("markdown");
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     const editable = container.querySelector<HTMLElement>(".cm-content");
     const view = editable === null ? null : EditorView.findFromDOM(editable);
@@ -8840,7 +9165,7 @@ describe("App syntax mode menu", () => {
       );
     }
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
     for (const text of ["## ", "##\t", "## Title"]) {
@@ -8854,7 +9179,7 @@ describe("App syntax mode menu", () => {
     }
     expect(container.querySelector(".is-h2 .wysiwyg-inline-text")?.textContent).toBe("Title");
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
     expect(container.querySelector(".markdown-preview-content h2")?.textContent).toBe("Title");
@@ -8879,8 +9204,7 @@ describe("App syntax mode menu", () => {
 
     await emitSyntaxMode("markdown");
     expect(statusLanguage()).toBe("Markdown");
-    expect(container.querySelector(".markdown-preview-toggle")).not.toBeNull();
-    expect(container.querySelector(".markdown-wysiwyg-toggle")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(true);
     expect(container.querySelector(".format-fence-button")).not.toBeNull();
 
     await act(async () => {
@@ -8891,7 +9215,7 @@ describe("App syntax mode menu", () => {
     );
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
     });
     expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
     expect(container.querySelector(".markdown-preview-content")?.innerHTML).toContain(
@@ -8899,14 +9223,14 @@ describe("App syntax mode menu", () => {
     );
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-wysiwyg-toggle")?.click();
+      dispatchWysiwygMenu();
     });
     expect(container.querySelector(".markdown-preview-pane")).toBeNull();
     expect(container.querySelector(".markdown-wysiwyg-editor")).not.toBeNull();
 
     await emitSyntaxMode("plain-text");
     expect(statusLanguage()).toBe("Plain Text");
-    expect(container.querySelector(".markdown-preview-toggle")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
     expect(container.querySelector(".markdown-wysiwyg-editor")).toBeNull();
     expect(container.querySelector(".cm-content")?.textContent).toContain("# Draft");
   });
@@ -8918,11 +9242,11 @@ describe("App syntax mode menu", () => {
 
     await emitSyntaxMode("markdown");
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".markdown-preview-toggle")?.click();
+      dispatchPreviewMenu();
       container.querySelector<HTMLButtonElement>(".new-tab-button")?.click();
     });
     expect(statusLanguage()).toBe("Plain Text");
-    expect(container.querySelector(".markdown-preview-toggle")).toBeNull();
+    expect(tauriEventMock.editorMenu.viewMode.available).toBe(false);
 
     await emitSyntaxMode("mermaid");
     expect(statusLanguage()).toBe("Mermaid");

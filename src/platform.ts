@@ -40,9 +40,17 @@ export const SYSTEM_OPEN_REQUESTED_EVENT = "textora-system-open-requested";
 
 export const EDITOR_MENU_COMMAND_EVENT = "textora-editor-menu-command";
 
+/** 原生菜单发出的固定命令及其菜单上下文版本；Rust 不附带文档、路径或模式载荷。 */
 export type EditorMenuCommand = {
-  command: "open" | "save" | "save-as";
+  command: "open" | "save" | "save-as" | "preview" | "wysiwyg";
   revision: number;
+};
+
+/** `View > Preview` / `View > WYSIWYG` 的投影：不可用时两项禁用且不勾选。 */
+export type EditorViewMode = {
+  available: boolean;
+  previewChecked: boolean;
+  wysiwygChecked: boolean;
 };
 
 export function syncEditorMenu(
@@ -50,12 +58,14 @@ export function syncEditorMenu(
   openAvailable: boolean,
   saveAvailable: boolean,
   saveAsAvailable: boolean,
+  viewMode: EditorViewMode,
 ): Promise<void> {
   return invoke<void>("sync_editor_menu", {
     revision,
     openAvailable,
     saveAvailable,
     saveAsAvailable,
+    viewMode,
   });
 }
 

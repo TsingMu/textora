@@ -18,11 +18,11 @@
 | [T07-01](T07-01-open/TASK.md) | `File > Open…` 与 `⌘O` 可打开单个本地文件，并建立最小共享桥接 | 现有打开流程 · complete · [RESULT](T07-01-open/RESULT.md) |
 | [T07-02](T07-02-save/TASK.md) | `File > Save` 与 `⌘S` 提供普通保存和首次保存 | 01 · complete · [RESULT](T07-02-save/RESULT.md) |
 | [T07-03](T07-03-save-as/TASK.md) | `File > Save As…` 与 `⇧⌘S` 提供另存为 | 02 · complete · [RESULT](T07-03-save-as/RESULT.md) |
-| T07-04 | `View` 提供 Markdown 的 Preview 和 WYSIWYG 模式切换 | 01 · draft |
+| [T07-04](T07-04-markdown-view/TASK.md) | `View` 提供 Markdown 的 Preview 和 WYSIWYG 模式切换 | 03 · complete · [RESULT](T07-04-markdown-view/RESULT.md) |
 | T07-05 | Mermaid 标签的 `View > Preview` 连接其独立预览 | 04 · draft |
 | T07-06 | `Edit > Fill Column Sequence` 从当前选择填充序列 | 01 · draft |
 | T07-07 | `Edit > Format Code Block` 格式化当前 fenced code block | 04 · draft |
 | T07-08 | `File > Export` 提供当前 Markdown 的 PDF 和 Word 导出入口 | 04 · draft |
 | T07-09 | 移除残余工具栏布局并做组合验收 | 01～08 已确认 · draft |
 
-01～03 已完成。其余子任务依据已交付的桥接和对应功能规格逐项准入。父模块验收覆盖 SPEC AC-1～AC-5、前后端全量检查及 macOS release 实机。关闭保护、全屏、窗口拖动和既有原生 `View` 偏好纳入组合回归。
+01～04 已完成。其余子任务依据已交付的桥接和对应功能规格逐项准入。父模块验收覆盖 SPEC AC-1～AC-5、前后端全量检查及 macOS release 实机。关闭保护、全屏、窗口拖动和既有原生 `View` 偏好纳入组合回归。

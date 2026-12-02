@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{
     Emitter, Manager,
@@ -35,10 +35,15 @@ const APP_OPEN_MENU_ID: &str = "textora-open";
 const APP_SAVE_MENU_ID: &str = "textora-save";
 const APP_SAVE_AS_MENU_ID: &str = "textora-save-as";
 const EDITOR_MENU_COMMAND_EVENT: &str = "textora-editor-menu-command";
-const FILE_MENU_COMMANDS: [(&str, &str); 3] = [
+const APP_PREVIEW_MENU_ID: &str = "textora-preview";
+const APP_WYSIWYG_MENU_ID: &str = "textora-wysiwyg";
+/// 参与前端投影的原生菜单项及其固定命令：File 的普通项与 View 的两个模式勾选项。
+const EDITOR_MENU_COMMANDS: [(&str, &str); 5] = [
     (APP_OPEN_MENU_ID, "open"),
     (APP_SAVE_MENU_ID, "save"),
     (APP_SAVE_AS_MENU_ID, "save-as"),
+    (APP_PREVIEW_MENU_ID, "preview"),
+    (APP_WYSIWYG_MENU_ID, "wysiwyg"),
 ];
 const APP_WORD_WRAP_MENU_ID: &str = "textora-word-wrap";
 const WORD_WRAP_CHANGED_EVENT: &str = "textora-word-wrap-changed";
@@ -147,6 +152,9 @@ struct ViewToggleChanged {
 struct EditorMenuRevision {
     revision: AtomicU64,
     window_generation: AtomicU64,
+    /// 最后成功应用的投影中两个 View 模式勾选项的勾选值。
+    preview_checked: AtomicBool,
+    wysiwyg_checked: AtomicBool,
 }
 
 impl EditorMenuRevision {
@@ -154,6 +162,15 @@ impl EditorMenuRevision {
     fn command(&self, command: &'static str) -> Option<EditorMenuCommand> {
         let revision = self.revision.load(Ordering::Relaxed);
         (revision != 0).then_some(EditorMenuCommand { command, revision })
+    }
+
+    /// View 模式勾选命令对应的可信勾选值；非勾选命令返回 `None`。
+    fn view_mode_checked(&self, command: &str) -> Option<bool> {
+        match command {
+            "preview" => Some(self.preview_checked.load(Ordering::Relaxed)),
+            "wysiwyg" => Some(self.wysiwyg_checked.load(Ordering::Relaxed)),
+            _ => None,
+        }
     }
 
     fn should_apply(&self, revision: u64) -> bool {
@@ -167,6 +184,8 @@ impl EditorMenuRevision {
     fn reset(&self) {
         self.window_generation.fetch_add(1, Ordering::Relaxed);
         self.publish(0);
+        self.preview_checked.store(false, Ordering::Relaxed);
+        self.wysiwyg_checked.store(false, Ordering::Relaxed);
     }
 }
 
@@ -176,34 +195,52 @@ struct EditorMenuCommand {
     revision: u64,
 }
 
-/// 前端同步的三项可用性与版本，作为一个投影原子应用。
+/// `View > Preview` / `View > WYSIWYG` 的投影：两项共同描述活动标签的视图模式，不可用时
+/// 两项都禁用且不勾选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EditorViewMode {
+    available: bool,
+    preview_checked: bool,
+    wysiwyg_checked: bool,
+}
+
+/// 前端同步的三项可用性、View 模式勾选与版本，作为一个投影原子应用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EditorMenuProjection {
     revision: u64,
     open: bool,
     save: bool,
     save_as: bool,
+    view_mode: EditorViewMode,
 }
 
-/// 应用一个投影：不新于已发布版本的忽略；菜单项更新成功后才发布版本，使 `on_menu_event`
-/// 读到的版本与可用性始终属于同一投影。`set_enabled` 只承担菜单项副作用。
+/// 应用一个投影：不新于已发布版本的忽略；菜单项更新成功后才记录勾选并发布版本，使
+/// `on_menu_event` 读到的版本、可用性与可信勾选始终属于同一投影。`apply` 只承担菜单项
+/// 副作用。
 fn apply_editor_menu_projection(
     revision: &EditorMenuRevision,
     window_generation: u64,
     projection: EditorMenuProjection,
-    set_enabled: impl FnOnce(EditorMenuProjection) -> Result<(), String>,
+    apply: impl FnOnce(EditorMenuProjection) -> Result<(), String>,
 ) -> Result<(), String> {
     if window_generation != revision.window_generation.load(Ordering::Relaxed)
         || !revision.should_apply(projection.revision)
     {
         return Ok(());
     }
-    set_enabled(projection)?;
+    apply(projection)?;
+    revision
+        .preview_checked
+        .store(projection.view_mode.preview_checked, Ordering::Relaxed);
+    revision
+        .wysiwyg_checked
+        .store(projection.view_mode.wysiwyg_checked, Ordering::Relaxed);
     revision.publish(projection.revision);
     Ok(())
 }
 
-fn set_file_menu_enabled(
+fn set_editor_menu_enabled(
     app: &tauri::AppHandle,
     projection: EditorMenuProjection,
 ) -> Result<(), String> {
@@ -211,6 +248,10 @@ fn set_file_menu_enabled(
     let save = file_menu_item(app, APP_SAVE_MENU_ID).ok_or("Save menu item is unavailable")?;
     let save_as =
         file_menu_item(app, APP_SAVE_AS_MENU_ID).ok_or("Save As menu item is unavailable")?;
+    let preview = view_toggle_menu_item(app, APP_PREVIEW_MENU_ID)
+        .ok_or("Preview menu item is unavailable")?;
+    let wysiwyg = view_toggle_menu_item(app, APP_WYSIWYG_MENU_ID)
+        .ok_or("WYSIWYG menu item is unavailable")?;
     open.set_enabled(projection.open)
         .map_err(|error| error.to_string())?;
     save.set_enabled(projection.save)
@@ -218,7 +259,26 @@ fn set_file_menu_enabled(
     save_as
         .set_enabled(projection.save_as)
         .map_err(|error| error.to_string())?;
+    preview
+        .set_checked(projection.view_mode.preview_checked)
+        .map_err(|error| error.to_string())?;
+    wysiwyg
+        .set_checked(projection.view_mode.wysiwyg_checked)
+        .map_err(|error| error.to_string())?;
+    preview
+        .set_enabled(projection.view_mode.available)
+        .map_err(|error| error.to_string())?;
+    wysiwyg
+        .set_enabled(projection.view_mode.available)
+        .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// 按固定 id 取出参与投影的原生菜单项：File 子菜单的普通项或 View 子菜单的勾选项。
+fn editor_menu_item(app: &tauri::AppHandle, id: &str) -> Option<MenuItemKind<tauri::Wry>> {
+    file_menu_item(app, id)
+        .map(MenuItemKind::MenuItem)
+        .or_else(|| view_toggle_menu_item(app, id).map(MenuItemKind::Check))
 }
 
 fn file_menu_item(app: &tauri::AppHandle, id: &str) -> Option<MenuItem<tauri::Wry>> {
@@ -242,12 +302,14 @@ fn sync_editor_menu(
     open_available: bool,
     save_available: bool,
     save_as_available: bool,
+    view_mode: EditorViewMode,
 ) {
     let projection = EditorMenuProjection {
         revision,
         open: open_available,
         save: save_available,
         save_as: save_as_available,
+        view_mode,
     };
     let generation = app
         .state::<EditorMenuRevision>()
@@ -264,9 +326,9 @@ fn sync_editor_menu(
                 &app.state::<EditorMenuRevision>(),
                 generation,
                 projection,
-                |projection| set_file_menu_enabled(&app, projection),
+                |projection| set_editor_menu_enabled(&app, projection),
             ) {
-                eprintln!("Failed to update File menu: {error}");
+                eprintln!("Failed to update editor menu: {error}");
             }
         },
     );
@@ -278,7 +340,7 @@ fn queue_editor_menu_update<E: std::fmt::Display>(
 ) {
     tauri::async_runtime::spawn(async move {
         if let Err(error) = dispatch(Box::new(update)) {
-            eprintln!("Failed to queue File menu update: {error}");
+            eprintln!("Failed to queue editor menu update: {error}");
         }
     });
 }
@@ -462,6 +524,24 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
         true,
         None::<&str>,
     )?;
+    // View > Preview / WYSIWYG：初始禁用且不勾选；勾选只跟随前端投影，不随 AppKit 点击
+    // 切换（on_menu_event 会先恢复为最后成功应用的投影）。
+    let preview_item = CheckMenuItem::with_id(
+        app_handle,
+        APP_PREVIEW_MENU_ID,
+        "Preview",
+        false,
+        false,
+        None::<&str>,
+    )?;
+    let wysiwyg_item = CheckMenuItem::with_id(
+        app_handle,
+        APP_WYSIWYG_MENU_ID,
+        "WYSIWYG",
+        false,
+        false,
+        None::<&str>,
+    )?;
     // View > Syntax：固定模式清单的受限单选子菜单；初始全部禁用且不勾选，前端注册
     // 监听并武装同步后经 update_syntax_menu 启用并同步唯一勾选项。
     let syntax_check_items = SYNTAX_MODES
@@ -554,6 +634,8 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
                 &[
                     &word_wrap_item,
                     &column_ruler_item,
+                    &preview_item,
+                    &wysiwyg_item,
                     &PredefinedMenuItem::separator(app_handle)?,
                     &syntax_submenu,
                     &PredefinedMenuItem::separator(app_handle)?,
@@ -594,21 +676,34 @@ pub fn run() {
             let id = event.id().as_ref();
             if id == APP_QUIT_MENU_ID {
                 emit_app_exit_requested(app_handle);
-            } else if let Some(command) = FILE_MENU_COMMANDS
+            } else if let Some(command) = EDITOR_MENU_COMMANDS
                 .iter()
                 .find_map(|&(item_id, command)| (id == item_id).then_some(command))
             {
-                let Some(item) = file_menu_item(app_handle, id) else {
+                let Some(item) = editor_menu_item(app_handle, id) else {
                     return;
                 };
+                let state = app_handle.state::<EditorMenuRevision>();
+                // macOS 点击 check item 时已先切换自身勾选。勾选只跟随最后成功应用的投影：
+                // 在做出任何决定前先恢复为该投影的勾选，被接受的命令随后由前端的新投影
+                // 更新最终状态；过期、禁用、无窗口或发送失败的点击因此不会留下错误勾选。
+                if let MenuItemKind::Check(check) = &item {
+                    if let Some(trusted) = state.view_mode_checked(command) {
+                        let _ = check.set_checked(trusted);
+                    }
+                }
+                let enabled = match &item {
+                    MenuItemKind::MenuItem(item) => item.is_enabled(),
+                    MenuItemKind::Check(item) => item.is_enabled(),
+                    _ => Ok(false),
+                };
+                if !enabled.unwrap_or(false) {
+                    return;
+                }
                 let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) else {
                     return;
                 };
-                if !item.is_enabled().unwrap_or(false) {
-                    return;
-                }
-                let Some(payload) = app_handle.state::<EditorMenuRevision>().command(command)
-                else {
+                let Some(payload) = state.command(command) else {
                     return;
                 };
                 #[cfg(target_os = "macos")]
@@ -711,9 +806,16 @@ pub fn run() {
                 ..
             } if label == MAIN_WINDOW_LABEL => {
                 app_handle.state::<EditorMenuRevision>().reset();
-                for (id, _) in FILE_MENU_COMMANDS {
-                    if let Some(item) = file_menu_item(app_handle, id) {
-                        let _ = item.set_enabled(false);
+                for (id, _) in EDITOR_MENU_COMMANDS {
+                    match editor_menu_item(app_handle, id) {
+                        Some(MenuItemKind::MenuItem(item)) => {
+                            let _ = item.set_enabled(false);
+                        }
+                        Some(MenuItemKind::Check(item)) => {
+                            let _ = item.set_checked(false);
+                            let _ = item.set_enabled(false);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -797,6 +899,19 @@ mod tests {
             open: true,
             save: true,
             save_as: true,
+            view_mode: EditorViewMode {
+                available: false,
+                preview_checked: false,
+                wysiwyg_checked: false,
+            },
+        }
+    }
+
+    fn view_mode(preview_checked: bool, wysiwyg_checked: bool) -> EditorViewMode {
+        EditorViewMode {
+            available: true,
+            preview_checked,
+            wysiwyg_checked,
         }
     }
 
@@ -872,6 +987,114 @@ mod tests {
         assert!(revision.command("save").is_none());
         apply_editor_menu_projection(&revision, 1, projection(1), |_| Ok(())).unwrap();
         assert_eq!(revision.command("save").unwrap().revision, 1);
+    }
+
+    #[test]
+    fn queued_view_mode_click_restores_the_previous_projection_check() {
+        use std::sync::{Arc, mpsc};
+        let revision = Arc::new(EditorMenuRevision::default());
+        let mut first = projection(1);
+        first.view_mode = view_mode(true, false);
+        apply_editor_menu_projection(&revision, 0, first, |_| Ok(())).unwrap();
+
+        // Tauri's main-thread dispatcher runs inline on the UI thread and queues worker calls.
+        let ui_thread = std::thread::current().id();
+        let (sender, receiver) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let clicked = revision.clone();
+        sender
+            .send(Box::new(move || {
+                // AppKit 已先把 Preview 切为未勾选；桥接必须按 A 的投影恢复为勾选，
+                // 并且命令仍携带 A 的版本。
+                assert_eq!(clicked.view_mode_checked("preview"), Some(true));
+                assert_eq!(clicked.command("preview").unwrap().revision, 1);
+            }))
+            .unwrap();
+        let target = revision.clone();
+        queue_editor_menu_update(
+            move |update| {
+                if std::thread::current().id() == ui_thread {
+                    update();
+                    Ok(())
+                } else {
+                    sender.send(update)
+                }
+            },
+            move || {
+                let mut second = projection(2);
+                second.view_mode = view_mode(false, true);
+                apply_editor_menu_projection(&target, 0, second, |_| Ok(())).unwrap();
+            },
+        );
+        // B 请求其投影在先，A 的排队点击在后：点击看到的是 A 的可信勾选。
+        for _ in 0..2 {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()();
+        }
+        assert_eq!(revision.view_mode_checked("preview"), Some(false));
+        assert_eq!(revision.view_mode_checked("wysiwyg"), Some(true));
+        assert_eq!(revision.command("wysiwyg").unwrap().revision, 2);
+    }
+
+    #[test]
+    fn view_mode_checks_follow_only_successfully_applied_projections() {
+        let revision = EditorMenuRevision::default();
+        assert_eq!(revision.view_mode_checked("preview"), Some(false));
+        assert_eq!(revision.view_mode_checked("wysiwyg"), Some(false));
+        assert_eq!(revision.view_mode_checked("open"), None);
+
+        let mut checked = projection(1);
+        checked.view_mode = view_mode(false, true);
+        apply_editor_menu_projection(&revision, 0, checked, |_| Ok(())).unwrap();
+        assert_eq!(revision.view_mode_checked("wysiwyg"), Some(true));
+        assert_eq!(revision.view_mode_checked("preview"), Some(false));
+
+        // 过期投影与失败的菜单更新都不改变可信勾选。
+        let mut stale = projection(1);
+        stale.view_mode = view_mode(true, true);
+        apply_editor_menu_projection(&revision, 0, stale, |_| panic!("stale projection applied"))
+            .unwrap();
+        let mut failing = projection(2);
+        failing.view_mode = view_mode(true, true);
+        apply_editor_menu_projection(&revision, 0, failing, |_| {
+            Err("menu item is unavailable".to_owned())
+        })
+        .unwrap_err();
+        assert_eq!(revision.view_mode_checked("wysiwyg"), Some(true));
+        assert_eq!(revision.view_mode_checked("preview"), Some(false));
+
+        // 主窗口销毁后清空勾选。
+        revision.reset();
+        assert_eq!(revision.view_mode_checked("preview"), Some(false));
+        assert_eq!(revision.view_mode_checked("wysiwyg"), Some(false));
+    }
+
+    #[test]
+    fn editor_menu_commands_are_unique_and_dispatch_view_modes_exclusively() {
+        // 每个参与投影的菜单项 id 与命令一一对应；两个 View 模式项不能落入 Syntax 前缀
+        // 分支，也不与查看偏好项共用 id，否则 on_menu_event 会把它当作其他事件。
+        let mut ids = std::collections::HashSet::new();
+        let mut commands = std::collections::HashSet::new();
+        for (id, command) in EDITOR_MENU_COMMANDS {
+            assert!(ids.insert(id), "duplicate menu id {id:?}");
+            assert!(commands.insert(command), "duplicate command {command:?}");
+        }
+        assert_eq!(EDITOR_MENU_COMMANDS.len(), 5);
+        for id in [APP_PREVIEW_MENU_ID, APP_WYSIWYG_MENU_ID] {
+            assert!(!id.starts_with(APP_SYNTAX_MENU_PREFIX));
+            assert!(!matches!(
+                id,
+                APP_WORD_WRAP_MENU_ID | APP_COLUMN_RULER_MENU_ID
+            ));
+        }
+        let command_of = |target: &str| {
+            EDITOR_MENU_COMMANDS
+                .iter()
+                .find(|(_, command)| *command == target)
+                .map(|(id, _)| *id)
+        };
+        assert_eq!(command_of("preview"), Some(APP_PREVIEW_MENU_ID));
+        assert_eq!(command_of("wysiwyg"), Some(APP_WYSIWYG_MENU_ID));
     }
 
     #[test]
