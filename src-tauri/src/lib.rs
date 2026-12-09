@@ -37,14 +37,16 @@ const APP_FORMAT_CODE_BLOCK_MENU_ID: &str = "textora-format-code-block";
 const APP_OPEN_MENU_ID: &str = "textora-open";
 const APP_SAVE_MENU_ID: &str = "textora-save";
 const APP_SAVE_AS_MENU_ID: &str = "textora-save-as";
+const APP_OPEN_CONTAINING_FOLDER_MENU_ID: &str = "textora-open-containing-folder";
 const EDITOR_MENU_COMMAND_EVENT: &str = "textora-editor-menu-command";
 const APP_PREVIEW_MENU_ID: &str = "textora-preview";
 const APP_WYSIWYG_MENU_ID: &str = "textora-wysiwyg";
 /// 参与前端投影的原生菜单项及其固定命令。
-const EDITOR_MENU_COMMANDS: [(&str, &str); 7] = [
+const EDITOR_MENU_COMMANDS: [(&str, &str); 8] = [
     (APP_OPEN_MENU_ID, "open"),
     (APP_SAVE_MENU_ID, "save"),
     (APP_SAVE_AS_MENU_ID, "save-as"),
+    (APP_OPEN_CONTAINING_FOLDER_MENU_ID, "open-containing-folder"),
     (APP_PREVIEW_MENU_ID, "preview"),
     (APP_WYSIWYG_MENU_ID, "wysiwyg"),
     (APP_FILL_COLUMN_SEQUENCE_MENU_ID, "fill-column-sequence"),
@@ -217,6 +219,7 @@ struct EditorMenuProjection {
     open: bool,
     save: bool,
     save_as: bool,
+    open_containing_folder: bool,
     fill_column_sequence: bool,
     format_code_block: bool,
     view_mode: EditorViewMode,
@@ -259,6 +262,9 @@ fn set_editor_menu_enabled(
         .ok_or("Save menu item is unavailable")?;
     let save_as = standard_editor_menu_item(app, FILE_MENU_ID, APP_SAVE_AS_MENU_ID)
         .ok_or("Save As menu item is unavailable")?;
+    let open_containing_folder =
+        standard_editor_menu_item(app, FILE_MENU_ID, APP_OPEN_CONTAINING_FOLDER_MENU_ID)
+            .ok_or("Open Containing Folder menu item is unavailable")?;
     let fill_column_sequence =
         standard_editor_menu_item(app, EDIT_MENU_ID, APP_FILL_COLUMN_SEQUENCE_MENU_ID)
             .ok_or("Fill Column Sequence menu item is unavailable")?;
@@ -275,6 +281,9 @@ fn set_editor_menu_enabled(
         .map_err(|error| error.to_string())?;
     save_as
         .set_enabled(projection.save_as)
+        .map_err(|error| error.to_string())?;
+    open_containing_folder
+        .set_enabled(projection.open_containing_folder)
         .map_err(|error| error.to_string())?;
     fill_column_sequence
         .set_enabled(projection.fill_column_sequence)
@@ -335,6 +344,7 @@ fn sync_editor_menu(
     open_available: bool,
     save_available: bool,
     save_as_available: bool,
+    open_containing_folder_available: bool,
     fill_column_sequence_available: bool,
     format_code_block_available: bool,
     view_mode: EditorViewMode,
@@ -344,6 +354,7 @@ fn sync_editor_menu(
         open: open_available,
         save: save_available,
         save_as: save_as_available,
+        open_containing_folder: open_containing_folder_available,
         fill_column_sequence: fill_column_sequence_available,
         format_code_block: format_code_block_available,
         view_mode,
@@ -544,6 +555,13 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
         false,
         Some("CmdOrCtrl+Shift+S"),
     )?;
+    let open_containing_folder_item = MenuItem::with_id(
+        app_handle,
+        APP_OPEN_CONTAINING_FOLDER_MENU_ID,
+        "Open Containing Folder",
+        false,
+        None::<&str>,
+    )?;
     // 门禁：默认勾选但禁用，前端完成事件监听注册与偏好同步后经受限命令启用。
     let word_wrap_item = CheckMenuItem::with_id(
         app_handle,
@@ -660,6 +678,7 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
                     &open_item,
                     &save_item,
                     &save_as_item,
+                    &open_containing_folder_item,
                     &PredefinedMenuItem::separator(app_handle)?,
                     &PredefinedMenuItem::close_window(app_handle, None)?,
                 ],
@@ -955,6 +974,7 @@ mod tests {
             open: true,
             save: true,
             save_as: true,
+            open_containing_folder: true,
             fill_column_sequence: false,
             format_code_block: false,
             view_mode: EditorViewMode {
@@ -990,6 +1010,7 @@ mod tests {
                 for command in [
                     "save",
                     "save-as",
+                    "open-containing-folder",
                     "fill-column-sequence",
                     "format-code-block",
                 ] {
@@ -1030,6 +1051,7 @@ mod tests {
         };
         let mut current = projection(2);
         current.format_code_block = true;
+        current.open_containing_folder = false;
         apply_editor_menu_projection(&revision, 0, current, record).unwrap();
         apply_editor_menu_projection(&revision, 0, projection(1), record).unwrap();
         assert_eq!(revision.command("save").unwrap().revision, 2);
@@ -1168,7 +1190,7 @@ mod tests {
             assert!(ids.insert(id), "duplicate menu id {id:?}");
             assert!(commands.insert(command), "duplicate command {command:?}");
         }
-        assert_eq!(EDITOR_MENU_COMMANDS.len(), 7);
+        assert_eq!(EDITOR_MENU_COMMANDS.len(), 8);
         for id in [APP_PREVIEW_MENU_ID, APP_WYSIWYG_MENU_ID] {
             assert!(!id.starts_with(APP_SYNTAX_MENU_PREFIX));
             assert!(!matches!(
@@ -1182,6 +1204,10 @@ mod tests {
                 .find(|(_, command)| *command == target)
                 .map(|(id, _)| *id)
         };
+        assert_eq!(
+            command_of("open-containing-folder"),
+            Some(APP_OPEN_CONTAINING_FOLDER_MENU_ID)
+        );
         assert_eq!(
             command_of("fill-column-sequence"),
             Some(APP_FILL_COLUMN_SEQUENCE_MENU_ID)

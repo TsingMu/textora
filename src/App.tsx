@@ -400,6 +400,7 @@ function App() {
     documentId: string;
     saveAvailable: boolean;
     saveAsAvailable: boolean;
+    folderPath: string | null;
     viewLanguage: "markdown" | "mermaid" | null;
     columnSequenceTarget: ColumnSequenceTarget | null;
     fenceFormatTarget: FenceFormatMenuTarget | null;
@@ -2043,11 +2044,15 @@ function App() {
     }
   }
 
-  async function handleOpenContainingFolder(menu: TabContextMenu) {
+  function handleOpenContainingFolder(menu: TabContextMenu) {
     dismissTabMenu(menu, true);
-    const tab = containingFolderTab(tabSessionRef.current, menu);
-    if (tabsAreLocked() || !tab || isBusy(tab.document)) return;
-    const target = { tabId: menu.tabId, documentId: menu.documentId, path: menu.path };
+    if (tabsAreLocked()) return;
+    void openFolderForTarget({ tabId: menu.tabId, documentId: menu.documentId, path: menu.path });
+  }
+
+  async function openFolderForTarget(target: ContainingFolderTarget) {
+    const tab = containingFolderTab(tabSessionRef.current, target);
+    if (!tab || isBusy(tab.document)) return;
     const request = ++folderRequest.current;
     setFolderError(null);
     try {
@@ -2546,6 +2551,17 @@ function App() {
               !isBusy(document)
             ) {
               void openSaveAsPanel(context.tabId);
+            } else if (
+              payload.command === "open-containing-folder" &&
+              context.folderPath !== null &&
+              context.folderPath === document.path
+            ) {
+              setTabMenu(null);
+              void openFolderForTarget({
+                tabId: context.tabId,
+                documentId: context.documentId,
+                path: context.folderPath,
+              });
             } else if (payload.command === "fill-column-sequence") {
               if (context.columnSequenceTarget !== null && !document.readOnly) {
                 editorRef.current?.fillColumnBlockSequence(context.columnSequenceTarget);
@@ -2595,6 +2611,7 @@ function App() {
   const markdownWysiwygOpen = activeTab?.markdownWysiwygOpen ?? false;
   const menuTabId = tabSession.activeTabId;
   const menuDocumentId = session.id;
+  const menuFolderPath = busy ? null : session.path;
   const mermaidPreviewOpen = activeTab?.mermaidPreviewOpen ?? false;
   const menuViewLanguage =
     activeLanguage === "markdown" || activeLanguage === "mermaid" ? activeLanguage : null;
@@ -2635,11 +2652,12 @@ function App() {
           documentId: menuDocumentId,
           saveAvailable: canSave,
           saveAsAvailable: canSaveAs,
+          folderPath: menuFolderPath,
           viewLanguage: menuViewLanguage,
           columnSequenceTarget: menuColumnSequenceTarget,
           fenceFormatTarget: menuFenceFormatTarget,
         };
-    void syncEditorMenu(revision, !busy, canSave, canSaveAs,
+    void syncEditorMenu(revision, !busy, canSave, canSaveAs, menuFolderPath !== null,
       menuColumnSequenceTarget !== null, menuFenceFormatTarget !== null, {
       previewAvailable: menuPreviewAvailable,
       wysiwygAvailable: menuWysiwygAvailable,
@@ -2656,6 +2674,7 @@ function App() {
     canSaveAs,
     menuTabId,
     menuDocumentId,
+    menuFolderPath,
     menuViewLanguage,
     menuPreviewAvailable,
     menuWysiwygAvailable,
@@ -3009,7 +3028,7 @@ function App() {
               type="button"
               role="menuitem"
               tabIndex={-1}
-              onClick={() => void handleOpenContainingFolder(visibleTabMenu)}
+              onClick={() => handleOpenContainingFolder(visibleTabMenu)}
             >
               Open Containing Folder
             </button>

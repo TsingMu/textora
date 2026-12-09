@@ -58,6 +58,7 @@ const tauriEventMock = vi.hoisted(() => ({
     openAvailable: false,
     saveAvailable: false,
     saveAsAvailable: false,
+    openContainingFolderAvailable: false,
     fillColumnSequenceAvailable: false,
     formatCodeBlockAvailable: false,
     viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
@@ -377,6 +378,11 @@ function dispatchSaveAsMenu(revision = tauriEventMock.editorMenu.revision) {
   tauriEventMock.editorMenuHandler?.({ command: "save-as", revision });
 }
 
+function dispatchContainingFolderMenu(revision = tauriEventMock.editorMenu.revision) {
+  expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
+  tauriEventMock.editorMenuHandler?.({ command: "open-containing-folder", revision });
+}
+
 function dispatchColumnSequenceMenu(revision = tauriEventMock.editorMenu.revision) {
   expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
   tauriEventMock.editorMenuHandler?.({ command: "fill-column-sequence", revision });
@@ -430,6 +436,7 @@ function resetTauriWindowMock() {
     openAvailable: false,
     saveAvailable: false,
     saveAsAvailable: false,
+    openContainingFolderAvailable: false,
     fillColumnSequenceAvailable: false,
     formatCodeBlockAvailable: false,
     viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
@@ -7697,6 +7704,38 @@ describe("App system file open flow", () => {
     expect(container.textContent).not.toContain("Could not open the containing folder");
   });
 
+  it("targets the active file from the native File menu and ignores a previous tab's revision", async () => {
+    await act(async () => root.render(<App />));
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.openAvailable).toBe(true));
+    expect(tauriEventMock.editorMenu.openContainingFolderAvailable).toBe(false);
+    await act(async () => dispatchContainingFolderMenu());
+
+    sessionCommandsMock.systemOpenResults.push(
+      { kind: "opened", source: "drag-drop", descriptor: droppedDescriptor },
+      {
+        kind: "opened",
+        source: "finder",
+        descriptor: { ...droppedDescriptor, id: "doc-second", path: "/tmp/elsewhere/dropped.md" },
+      },
+    );
+    await emitSystemOpenRequest();
+    await vi.waitFor(() => expect(container.querySelectorAll(".document-tab-select")).toHaveLength(3));
+    expect(tauriEventMock.editorMenu.openContainingFolderAvailable).toBe(true);
+    const secondRevision = tauriEventMock.editorMenu.revision;
+    await act(async () => dispatchContainingFolderMenu());
+
+    const firstFile = container.querySelectorAll<HTMLButtonElement>(".document-tab-select")[1];
+    await act(async () => firstFile.click());
+    expect(tauriEventMock.editorMenu.openContainingFolderAvailable).toBe(true);
+    await act(async () => dispatchContainingFolderMenu(secondRevision));
+    await act(async () => dispatchContainingFolderMenu());
+
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "open_containing_folder")).toEqual([
+      ["open_containing_folder", { id: "doc-second" }],
+      ["open_containing_folder", { id: "doc-drop" }],
+    ]);
+  });
+
   it("adopts a dropped file as a new active tab without replacing the current tab", async () => {
     await act(async () => {
       root.render(<App />);
@@ -10151,26 +10190,36 @@ describe("App first-save file name", () => {
     await setPanelFileName(input, "saved.txt");
     await clickPanelButton(".confirm-save");
     await vi.waitFor(() => expect(tab.textContent).toBe("saved.txt"));
+    expect(tauriEventMock.editorMenu.openContainingFolderAvailable).toBe(true);
+    const originalRevision = tauriEventMock.editorMenu.revision;
     await openFileTabMenu(tab);
     const originalItem = folderMenuItem();
     expect(originalItem).not.toBeNull();
 
     await act(async () => dispatchSaveAsMenu());
     await vi.waitFor(() => expect(container.querySelector(".save-as-dialog")).not.toBeNull());
+    expect(tauriEventMock.editorMenu.openContainingFolderAvailable).toBe(false);
+    await act(async () => dispatchContainingFolderMenu());
     expect(originalItem?.isConnected).toBe(false);
     await clickPanelButton(".save-as-location-button");
     await vi.waitFor(() => expect(container.querySelector(".save-as-location")?.textContent).toContain("documents"));
     await clickPanelButton(".confirm-save");
     await vi.waitFor(() => expect(container.querySelector(".save-as-dialog")).toBeNull());
+    expect(tauriEventMock.editorMenu.openContainingFolderAvailable).toBe(true);
+    await act(async () => dispatchContainingFolderMenu(originalRevision));
     expect(folderMenuItem()).toBeNull();
     expect(backendCalls("open_containing_folder")).toEqual([]);
 
     await openFileTabMenu(tab);
     await act(async () => folderMenuItem()!.click());
+    await act(async () => dispatchContainingFolderMenu());
     expect(writtenSaveHeaders()["textora-directory-id"]).toBe("grant-default");
     expect((backendCalls("save_document_as_at")[1][2] as { headers: Record<string, string> })
       .headers["textora-directory-id"]).toBe("grant-other");
-    expect(backendCalls("open_containing_folder")).toEqual([["open_containing_folder", { id: "doc-saved" }]]);
+    expect(backendCalls("open_containing_folder")).toEqual([
+      ["open_containing_folder", { id: "doc-saved" }],
+      ["open_containing_folder", { id: "doc-saved" }],
+    ]);
   });
 
   it("prefills the suggested file name from the temporary syntax mode", async () => {
