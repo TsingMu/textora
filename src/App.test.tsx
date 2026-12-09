@@ -7,6 +7,7 @@ import { undo } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import JSZip from "jszip";
 import { EDITOR_MENU_COMMAND_EVENT, type EditorMenuCommand } from "./platform";
 
 // jsdom does not implement Range geometry. CodeMirror schedules text measurement
@@ -59,6 +60,7 @@ const tauriEventMock = vi.hoisted(() => ({
     saveAvailable: false,
     saveAsAvailable: false,
     openContainingFolderAvailable: false,
+    exportAvailable: false,
     fillColumnSequenceAvailable: false,
     formatCodeBlockAvailable: false,
     viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
@@ -383,6 +385,14 @@ function dispatchContainingFolderMenu(revision = tauriEventMock.editorMenu.revis
   tauriEventMock.editorMenuHandler?.({ command: "open-containing-folder", revision });
 }
 
+function dispatchExportMenu(
+  format: "pdf" | "docx",
+  revision = tauriEventMock.editorMenu.revision,
+) {
+  expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
+  tauriEventMock.editorMenuHandler?.({ command: `export-${format}`, revision });
+}
+
 function dispatchColumnSequenceMenu(revision = tauriEventMock.editorMenu.revision) {
   expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
   tauriEventMock.editorMenuHandler?.({ command: "fill-column-sequence", revision });
@@ -437,6 +447,7 @@ function resetTauriWindowMock() {
     saveAvailable: false,
     saveAsAvailable: false,
     openContainingFolderAvailable: false,
+    exportAvailable: false,
     fillColumnSequenceAvailable: false,
     formatCodeBlockAvailable: false,
     viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
@@ -9575,23 +9586,24 @@ describe("App syntax mode menu", () => {
     expect(container.querySelector(".cm-content")).not.toBeNull();
   });
 
-  it.each(["pdf", "docx"] as const)("exports the unsaved Markdown snapshot as %s without changing source", async (format) => {
+  it.each(["pdf", "docx"] as const)("exports the unsaved Markdown snapshot as %s from the native menu without changing source", async (format) => {
     let finish: (saved: boolean) => void = () => {};
     const pending = new Promise<boolean>((resolve) => { finish = resolve; });
     const backend = invokeMock.getMockImplementation();
     invokeMock.mockImplementation((cmd: string, ...args: unknown[]) => cmd === `export_markdown_${format}` ? pending : backend?.(cmd, ...args));
     await act(async () => root.render(<App />));
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.openAvailable).toBe(true));
+    // 工具栏不再提供导出控件；未保存标签只有在 Syntax 选为 Markdown 后才启用原生入口。
     expect(container.querySelector(".markdown-export-select")).toBeNull();
+    expect(container.querySelector(".titlebar select")).toBeNull();
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
     await emitSyntaxMode("markdown");
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
     const editable = container.querySelector<HTMLElement>(".cm-content");
     const view = editable ? EditorView.findFromDOM(editable) : null;
     if (!view) throw new Error("missing source editor");
     await act(async () => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "# 未保存内容\n\n**格式**" } }));
-    await act(async () => {
-      const menu = container.querySelector<HTMLSelectElement>(".markdown-export-select");
-      if (!menu) throw new Error("missing export menu");
-      menu.value = format; menu.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await act(async () => dispatchExportMenu(format));
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === `export_markdown_${format}`)).toBe(true));
     if (format === "pdf") expect(document.getElementById("markdown-export-root")?.innerHTML).toContain("<strong>格式</strong>");
     else {
@@ -9599,31 +9611,28 @@ describe("App syntax mode menu", () => {
       expect(call?.[1]).toBeInstanceOf(Uint8Array);
       expect(call?.[2]?.headers?.["textora-export-filename"]).toContain(".docx");
     }
-    expect(container.querySelector<HTMLSelectElement>(".markdown-export-select")?.disabled).toBe(true);
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
     expect(view.contentDOM.getAttribute("contenteditable")).toBe("false");
     const before = view.state.doc.toString();
     await act(async () => { finish(false); await pending; });
     await vi.waitFor(() => expect(document.getElementById("markdown-export-root")).toBeNull());
     expect(view.state.doc.toString()).toBe(before);
-    expect(container.querySelector<HTMLSelectElement>(".markdown-export-select")?.disabled).toBe(false);
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(true));
     expect(view.contentDOM.getAttribute("contenteditable")).toBe("true");
     expect(container.querySelector(".dirty-dot")).not.toBeNull();
   });
 
-  it.each(["pdf", "docx"] as const)("restores editing after a failed %s export", async (format) => {
+  it.each(["pdf", "docx"] as const)("restores editing after a failed %s export from the native menu", async (format) => {
     const backend = invokeMock.getMockImplementation();
     invokeMock.mockImplementation((cmd: string, ...args: unknown[]) => cmd === `export_markdown_${format}`
       ? Promise.reject("Cannot save export") : backend?.(cmd, ...args));
     await act(async () => root.render(<App />));
     await emitSyntaxMode("markdown");
-    await act(async () => {
-      const menu = container.querySelector<HTMLSelectElement>(".markdown-export-select");
-      if (!menu) throw new Error("missing export menu");
-      menu.value = format; menu.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(true));
+    await act(async () => dispatchExportMenu(format));
     await vi.waitFor(() => expect(container.querySelector(".notice-export")?.textContent).toContain("Cannot save export"));
     expect(document.getElementById("markdown-export-root")).toBeNull();
-    expect(container.querySelector<HTMLSelectElement>(".markdown-export-select")?.disabled).toBe(false);
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
     expect(container.querySelector(".cm-content")?.getAttribute("contenteditable")).toBe("true");
   });
 
@@ -9957,6 +9966,328 @@ describe("App syntax mode menu", () => {
         { available: false, checkedMode: null },
       ]);
     });
+  });
+});
+
+describe("App markdown export menu", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  beforeEach(() => {
+    (
+      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT = true;
+    invokeMock.mockReset();
+    resetTauriWindowMock();
+    setupInvoke();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    // 用例中途失败时挂起的导出不会自行清理打印快照。
+    document.getElementById("markdown-export-root")?.remove();
+  });
+
+  type Sample = { id: string; path: string; content: string; readOnly?: boolean };
+  const notes: Sample = { id: "doc-export-notes", path: "/tmp/export/notes.md", content: "# Notes\n\nSaved body\n" };
+  const second: Sample = { id: "doc-export-second", path: "/tmp/export/second.md", content: "# Second\n" };
+  const locked: Sample = { id: "doc-export-locked", path: "/tmp/export/locked.md", content: "# Locked\n", readOnly: true };
+  const plain: Sample = { id: "doc-export-plain", path: "/tmp/export/plain.txt", content: "Plain text\n" };
+  const diagram: Sample = { id: "doc-export-diagram", path: "/tmp/export/diagram.mmd", content: "graph TD;\n  A-->B;\n" };
+
+  function descriptor(file: Sample) {
+    return {
+      id: file.id,
+      path: file.path,
+      displayName: file.path.slice(file.path.lastIndexOf("/") + 1),
+      byteCount: 5,
+      encoding: { utf8: { bom: false } },
+      lineEnding: "lf",
+      fingerprint: { sizeBytes: 5, sha256: file.id },
+      readOnly: file.readOnly ?? false,
+    };
+  }
+
+  // 读取内容按文档 id 返回；未挂起的导出请求默认返回成功（用户确认保存）。
+  function mockBackend(...files: Sample[]) {
+    const contents = Object.fromEntries(files.map((file) => [file.id, file.content]));
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "health_check") {
+        return { service: "document-core", version: "0.1.0" };
+      }
+      if (cmd === "read_document_content") {
+        return new TextEncoder().encode(contents[(args as { id: string }).id] ?? "").buffer;
+      }
+      if (cmd === "refresh_external_document") return null;
+      if (cmd === "prepare_save_as") return { fileName: "notes", directory: null };
+      if (cmd === "update_syntax_menu" || cmd === "initialize_word_wrap_menu" || cmd === "initialize_column_ruler_menu") {
+        return undefined;
+      }
+      if (cmd === "export_markdown_pdf" || cmd === "export_markdown_docx") return true;
+      throw new Error(`unexpected invoke ${cmd}`);
+    });
+  }
+
+  async function openThroughSystemQueue(...files: Sample[]) {
+    sessionCommandsMock.systemOpenResults.push(
+      ...files.map((file) => ({ kind: "opened", source: "drag-drop", descriptor: descriptor(file) })),
+    );
+    await emitSystemOpenRequest();
+  }
+
+  function exportCalls(): unknown[][] {
+    return invokeMock.mock.calls.filter(
+      ([cmd]) => cmd === "export_markdown_pdf" || cmd === "export_markdown_docx",
+    );
+  }
+
+  function activeTabName(): string {
+    return container.querySelector(".document-tab.is-active .document-tab-title")?.textContent ?? "";
+  }
+
+  async function activateTab(name: string) {
+    const tab = Array.from(container.querySelectorAll<HTMLButtonElement>(".document-tab-select"))
+      .find((item) => item.querySelector(".document-tab-title")?.textContent === name);
+    await act(async () => {
+      tab?.click();
+      await Promise.resolve();
+    });
+  }
+
+  async function emitSyntaxMode(mode: string) {
+    await vi.waitFor(() => {
+      expect(tauriEventMock.syntaxModeHandler).toBeTypeOf("function");
+    });
+    await act(async () => {
+      tauriEventMock.syntaxModeHandler?.({ mode });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  function editorView() {
+    return EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+  }
+
+  it("enables Export for Markdown in source, Preview and WYSIWYG views, including read-only, without a toolbar duplicate", async () => {
+    mockBackend(notes, locked);
+    await act(async () => root.render(<App />));
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.openAvailable).toBe(true));
+    // 新建 Untitled 默认 Plain Text：原生入口禁用，工具栏不再有导出控件。
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
+    expect(container.querySelector(".markdown-export-select")).toBeNull();
+    expect(container.querySelector(".titlebar select")).toBeNull();
+
+    await openThroughSystemQueue(notes);
+    await vi.waitFor(() => expect(activeTabName()).toBe("notes.md"));
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
+
+    await act(async () => dispatchPreviewMenu());
+    expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
+
+    await act(async () => dispatchWysiwygMenu());
+    expect(container.querySelector('[aria-label="Markdown WYSIWYG editor"]')).not.toBeNull();
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
+
+    await act(async () => dispatchWysiwygMenu());
+    expect(container.querySelector('[aria-label="Markdown WYSIWYG editor"]')).toBeNull();
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
+
+    // 只读文档同样可以导出。
+    await openThroughSystemQueue(locked);
+    await vi.waitFor(() => expect(activeTabName()).toBe("locked.md"));
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
+  });
+
+  it("disables Export for other languages and while the Save As panel is open", async () => {
+    mockBackend(plain, diagram, notes);
+    await act(async () => root.render(<App />));
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.openAvailable).toBe(true));
+
+    await openThroughSystemQueue(plain);
+    await vi.waitFor(() => expect(activeTabName()).toBe("plain.txt"));
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
+
+    await openThroughSystemQueue(diagram);
+    await vi.waitFor(() => expect(activeTabName()).toBe("diagram.mmd"));
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
+
+    await openThroughSystemQueue(notes);
+    await vi.waitFor(() => expect(activeTabName()).toBe("notes.md"));
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
+
+    // 另存为面板打开期间禁用；当前版本的命令也不得发起导出。
+    await act(async () => dispatchSaveAsMenu());
+    await vi.waitFor(() => expect(container.querySelector(".save-as-dialog")).not.toBeNull());
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(false));
+    await act(async () => {
+      dispatchExportMenu("pdf");
+      dispatchExportMenu("docx");
+    });
+    expect(exportCalls()).toEqual([]);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-cancel")?.click();
+    });
+    await vi.waitFor(() => expect(container.querySelector(".save-as-dialog")).toBeNull());
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(true));
+  });
+
+  it("keeps Export disabled for a restored Markdown tab until the session restore finishes", async () => {
+    mockBackend(notes);
+    let finishRestore = () => {};
+    sessionCommandsMock.restoreSteps = [
+      { kind: "started", total: 1, activeIndex: 0 },
+      { kind: "item", descriptor: descriptor(notes), manifestIndex: 0 },
+      new Promise<{ kind: "done" }>((resolve) => {
+        finishRestore = () => resolve({ kind: "done" });
+      }),
+    ];
+    await act(async () => root.render(<App />));
+    // 恢复收尾前活动标签仍是占位 Untitled，恢复出的 Markdown 只在后台。
+    await vi.waitFor(() =>
+      expect(Array.from(container.querySelectorAll(".document-tab-title"), (node) => node.textContent))
+        .toContain("notes.md"),
+    );
+    expect(activeTabName()).toBe("Untitled");
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
+
+    await act(async () => {
+      dispatchExportMenu("pdf");
+      dispatchExportMenu("docx");
+    });
+    expect(exportCalls()).toEqual([]);
+
+    await act(async () => {
+      finishRestore();
+    });
+    await vi.waitFor(() => expect(activeTabName()).toBe("notes.md"));
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(true));
+  });
+
+  it.each(["pdf", "docx"] as const)("exports the unsaved marker as %s from a saved file and keeps the source path, bytes and dirty state", async (format) => {
+    mockBackend(notes);
+    let finish: (saved: boolean) => void = () => {};
+    const pending = new Promise<boolean>((resolve) => { finish = resolve; });
+    const backend = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation((cmd: string, ...args: unknown[]) =>
+      cmd === `export_markdown_${format}` ? pending : backend?.(cmd, ...args));
+    await act(async () => root.render(<App />));
+    await openThroughSystemQueue(notes);
+    await vi.waitFor(() => expect(activeTabName()).toBe("notes.md"));
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(true));
+    expect(container.querySelector(".dirty-dot")).toBeNull();
+
+    const view = editorView();
+    const marker = `UNSAVED-${format}-7f3a`;
+    await act(async () => {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: `${notes.content}${marker}\n` } });
+    });
+    expect(container.querySelector(".dirty-dot")).not.toBeNull();
+    const source = view.state.doc.toString();
+
+    await act(async () => dispatchExportMenu(format));
+    await vi.waitFor(() => expect(exportCalls()).toHaveLength(1));
+    const call = exportCalls()[0];
+    expect(call[0]).toBe(`export_markdown_${format}`);
+    // 输出取自发起当下的未保存内容。
+    if (format === "pdf") {
+      expect(call[1]).toEqual({ fileName: "notes.pdf" });
+      expect(document.getElementById("markdown-export-root")?.innerHTML).toContain(marker);
+    } else {
+      const zip = await JSZip.loadAsync(call[1] as Uint8Array);
+      expect(await zip.file("word/document.xml")!.async("string")).toContain(marker);
+      expect((call[2] as { headers: Record<string, string> }).headers["textora-export-filename"]).toBe("notes.docx");
+    }
+    // 导出期间锁定编辑，结束后恢复；源文件未被保存或改写，路径与脏状态保留。
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
+    expect(view.contentDOM.getAttribute("contenteditable")).toBe("false");
+    expect(activeTabName()).toBe("notes.md");
+
+    await act(async () => { finish(true); await pending; });
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(true));
+    expect(document.getElementById("markdown-export-root")).toBeNull();
+    expect(container.querySelector(".notice-export")?.textContent).toContain(
+      format === "pdf" ? "PDF exported." : "Word document exported.",
+    );
+    expect(view.state.doc.toString()).toBe(source);
+    expect(view.contentDOM.getAttribute("contenteditable")).toBe("true");
+    expect(activeTabName()).toBe("notes.md");
+    expect(container.querySelector(".dirty-dot")).not.toBeNull();
+    expect(invokeMock.mock.calls.some(([cmd]) => String(cmd).startsWith("save_document"))).toBe(false);
+  });
+
+  it("rejects stale, cross-tab, language-changed and locked export events", async () => {
+    mockBackend(notes, second);
+    await act(async () => root.render(<App />));
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.openAvailable).toBe(true));
+
+    // 语言改变：切回 Plain Text 后，旧版本事件和当前版本事件都不得导出。
+    await emitSyntaxMode("markdown");
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(true));
+    const untitledRevision = tauriEventMock.editorMenu.revision;
+    await emitSyntaxMode("java");
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(false));
+    await act(async () => {
+      dispatchExportMenu("pdf", untitledRevision);
+      dispatchExportMenu("docx");
+    });
+    expect(exportCalls()).toEqual([]);
+
+    // 跨标签：后台标签的菜单版本不能作用于当前活动标签。
+    await openThroughSystemQueue(notes, second);
+    await vi.waitFor(() => expect(activeTabName()).toBe("second.md"));
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
+    const secondRevision = tauriEventMock.editorMenu.revision;
+    await activateTab("notes.md");
+    expect(activeTabName()).toBe("notes.md");
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
+    await act(async () => dispatchExportMenu("pdf", secondRevision));
+    expect(exportCalls()).toEqual([]);
+  });
+
+  it("starts only one export while requests repeat or alternate formats", async () => {
+    mockBackend(notes);
+    let finish: (saved: boolean) => void = () => {};
+    const pending = new Promise<boolean>((resolve) => { finish = resolve; });
+    const backend = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation((cmd: string, ...args: unknown[]) =>
+      cmd === "export_markdown_pdf" || cmd === "export_markdown_docx" ? pending : backend?.(cmd, ...args));
+    await act(async () => root.render(<App />));
+    await openThroughSystemQueue(notes);
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(true));
+
+    // 菜单尚未变灰时同一拍内连续点选并交替格式。
+    await act(async () => {
+      dispatchExportMenu("pdf");
+      dispatchExportMenu("pdf");
+      dispatchExportMenu("docx");
+    });
+    await vi.waitFor(() => expect(exportCalls()).toHaveLength(1));
+    expect(exportCalls()[0]).toEqual(["export_markdown_pdf", { fileName: "notes.pdf" }]);
+    expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
+
+    // 导出尚未结束时再次点选，仍只有一次请求。
+    await act(async () => {
+      dispatchExportMenu("docx");
+      dispatchExportMenu("pdf");
+    });
+    expect(exportCalls()).toHaveLength(1);
+    expect(document.getElementById("markdown-export-root")).not.toBeNull();
+
+    // 取消后恢复可用性，可以再次发起另一格式。
+    await act(async () => { finish(false); await pending; });
+    await vi.waitFor(() => expect(tauriEventMock.editorMenu.exportAvailable).toBe(true));
+    expect(document.getElementById("markdown-export-root")).toBeNull();
+    expect(container.querySelector(".notice-export")).toBeNull();
+    await act(async () => dispatchExportMenu("docx"));
+    await vi.waitFor(() => expect(exportCalls()).toHaveLength(2));
+    await vi.waitFor(() => expect(exportCalls()[1]?.[0]).toBe("export_markdown_docx"));
   });
 });
 

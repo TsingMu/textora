@@ -36,13 +36,14 @@ beforeEach(() => {
 it("synchronizes the File commands and View mode checks with the native menu revision", async () => {
   invokeMock.mockResolvedValue(undefined);
   const viewMode = { previewAvailable: true, wysiwygAvailable: false, previewChecked: true, wysiwygChecked: false };
-  await syncEditorMenu(4, true, false, true, false, true, true, viewMode);
+  await syncEditorMenu(4, true, false, true, false, true, true, true, viewMode);
   expect(invokeMock).toHaveBeenCalledWith("sync_editor_menu", {
     revision: 4,
     openAvailable: true,
     saveAvailable: false,
     saveAsAvailable: true,
     openContainingFolderAvailable: false,
+    exportAvailable: true,
     fillColumnSequenceAvailable: true,
     formatCodeBlockAvailable: true,
     viewMode: { previewAvailable: true, wysiwygAvailable: false, previewChecked: true, wysiwygChecked: false },

@@ -38,15 +38,20 @@ const APP_OPEN_MENU_ID: &str = "textora-open";
 const APP_SAVE_MENU_ID: &str = "textora-save";
 const APP_SAVE_AS_MENU_ID: &str = "textora-save-as";
 const APP_OPEN_CONTAINING_FOLDER_MENU_ID: &str = "textora-open-containing-folder";
+const APP_EXPORT_SUBMENU_ID: &str = "textora-export";
+const APP_EXPORT_PDF_MENU_ID: &str = "textora-export-pdf";
+const APP_EXPORT_DOCX_MENU_ID: &str = "textora-export-docx";
 const EDITOR_MENU_COMMAND_EVENT: &str = "textora-editor-menu-command";
 const APP_PREVIEW_MENU_ID: &str = "textora-preview";
 const APP_WYSIWYG_MENU_ID: &str = "textora-wysiwyg";
 /// 参与前端投影的原生菜单项及其固定命令。
-const EDITOR_MENU_COMMANDS: [(&str, &str); 8] = [
+const EDITOR_MENU_COMMANDS: [(&str, &str); 10] = [
     (APP_OPEN_MENU_ID, "open"),
     (APP_SAVE_MENU_ID, "save"),
     (APP_SAVE_AS_MENU_ID, "save-as"),
     (APP_OPEN_CONTAINING_FOLDER_MENU_ID, "open-containing-folder"),
+    (APP_EXPORT_PDF_MENU_ID, "export-pdf"),
+    (APP_EXPORT_DOCX_MENU_ID, "export-docx"),
     (APP_PREVIEW_MENU_ID, "preview"),
     (APP_WYSIWYG_MENU_ID, "wysiwyg"),
     (APP_FILL_COLUMN_SEQUENCE_MENU_ID, "fill-column-sequence"),
@@ -220,6 +225,8 @@ struct EditorMenuProjection {
     save: bool,
     save_as: bool,
     open_containing_folder: bool,
+    /// `File > Export` 两个格式共用的可用性；事件只携带各自的固定命令。
+    export: bool,
     fill_column_sequence: bool,
     format_code_block: bool,
     view_mode: EditorViewMode,
@@ -265,6 +272,10 @@ fn set_editor_menu_enabled(
     let open_containing_folder =
         standard_editor_menu_item(app, FILE_MENU_ID, APP_OPEN_CONTAINING_FOLDER_MENU_ID)
             .ok_or("Open Containing Folder menu item is unavailable")?;
+    let export_pdf = export_menu_item(app, APP_EXPORT_PDF_MENU_ID)
+        .ok_or("Export PDF menu item is unavailable")?;
+    let export_docx = export_menu_item(app, APP_EXPORT_DOCX_MENU_ID)
+        .ok_or("Export Word menu item is unavailable")?;
     let fill_column_sequence =
         standard_editor_menu_item(app, EDIT_MENU_ID, APP_FILL_COLUMN_SEQUENCE_MENU_ID)
             .ok_or("Fill Column Sequence menu item is unavailable")?;
@@ -284,6 +295,12 @@ fn set_editor_menu_enabled(
         .map_err(|error| error.to_string())?;
     open_containing_folder
         .set_enabled(projection.open_containing_folder)
+        .map_err(|error| error.to_string())?;
+    export_pdf
+        .set_enabled(projection.export)
+        .map_err(|error| error.to_string())?;
+    export_docx
+        .set_enabled(projection.export)
         .map_err(|error| error.to_string())?;
     fill_column_sequence
         .set_enabled(projection.fill_column_sequence)
@@ -314,9 +331,26 @@ fn editor_menu_item(app: &tauri::AppHandle, id: &str) -> Option<MenuItemKind<tau
     ) {
         return standard_editor_menu_item(app, EDIT_MENU_ID, id).map(MenuItemKind::MenuItem);
     }
+    if matches!(id, APP_EXPORT_PDF_MENU_ID | APP_EXPORT_DOCX_MENU_ID) {
+        return export_menu_item(app, id).map(MenuItemKind::MenuItem);
+    }
     standard_editor_menu_item(app, FILE_MENU_ID, id)
         .map(MenuItemKind::MenuItem)
         .or_else(|| view_toggle_menu_item(app, id).map(MenuItemKind::Check))
+}
+
+/// `File > Export` 子菜单内的普通项；Export 是 File 下按固定 id 定位的嵌套子菜单。
+fn export_menu_item(app: &tauri::AppHandle, id: &str) -> Option<MenuItem<tauri::Wry>> {
+    let MenuItemKind::Submenu(file) = app.menu()?.get(FILE_MENU_ID)? else {
+        return None;
+    };
+    let MenuItemKind::Submenu(export) = file.get(APP_EXPORT_SUBMENU_ID)? else {
+        return None;
+    };
+    match export.get(id)? {
+        MenuItemKind::MenuItem(item) => Some(item),
+        _ => None,
+    }
 }
 
 fn standard_editor_menu_item(
@@ -345,6 +379,7 @@ fn sync_editor_menu(
     save_available: bool,
     save_as_available: bool,
     open_containing_folder_available: bool,
+    export_available: bool,
     fill_column_sequence_available: bool,
     format_code_block_available: bool,
     view_mode: EditorViewMode,
@@ -355,6 +390,7 @@ fn sync_editor_menu(
         save: save_available,
         save_as: save_as_available,
         open_containing_folder: open_containing_folder_available,
+        export: export_available,
         fill_column_sequence: fill_column_sequence_available,
         format_code_block: format_code_block_available,
         view_mode,
@@ -562,6 +598,28 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
         false,
         None::<&str>,
     )?;
+    // File > Export：初始禁用的嵌套子菜单，两个格式共用前端投影的可用性。
+    let export_pdf_item = MenuItem::with_id(
+        app_handle,
+        APP_EXPORT_PDF_MENU_ID,
+        "PDF (.pdf)…",
+        false,
+        None::<&str>,
+    )?;
+    let export_docx_item = MenuItem::with_id(
+        app_handle,
+        APP_EXPORT_DOCX_MENU_ID,
+        "Word (.docx)…",
+        false,
+        None::<&str>,
+    )?;
+    let export_submenu = Submenu::with_id_and_items(
+        app_handle,
+        APP_EXPORT_SUBMENU_ID,
+        "Export",
+        true,
+        &[&export_pdf_item, &export_docx_item],
+    )?;
     // 门禁：默认勾选但禁用，前端完成事件监听注册与偏好同步后经受限命令启用。
     let word_wrap_item = CheckMenuItem::with_id(
         app_handle,
@@ -679,6 +737,7 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
                     &save_item,
                     &save_as_item,
                     &open_containing_folder_item,
+                    &export_submenu,
                     &PredefinedMenuItem::separator(app_handle)?,
                     &PredefinedMenuItem::close_window(app_handle, None)?,
                 ],
@@ -975,6 +1034,7 @@ mod tests {
             save: true,
             save_as: true,
             open_containing_folder: true,
+            export: false,
             fill_column_sequence: false,
             format_code_block: false,
             view_mode: EditorViewMode {
@@ -1011,6 +1071,8 @@ mod tests {
                     "save",
                     "save-as",
                     "open-containing-folder",
+                    "export-pdf",
+                    "export-docx",
                     "fill-column-sequence",
                     "format-code-block",
                 ] {
@@ -1052,6 +1114,7 @@ mod tests {
         let mut current = projection(2);
         current.format_code_block = true;
         current.open_containing_folder = false;
+        current.export = true;
         apply_editor_menu_projection(&revision, 0, current, record).unwrap();
         apply_editor_menu_projection(&revision, 0, projection(1), record).unwrap();
         assert_eq!(revision.command("save").unwrap().revision, 2);
@@ -1190,8 +1253,15 @@ mod tests {
             assert!(ids.insert(id), "duplicate menu id {id:?}");
             assert!(commands.insert(command), "duplicate command {command:?}");
         }
-        assert_eq!(EDITOR_MENU_COMMANDS.len(), 8);
-        for id in [APP_PREVIEW_MENU_ID, APP_WYSIWYG_MENU_ID] {
+        assert_eq!(EDITOR_MENU_COMMANDS.len(), 10);
+        // 导出项及其子菜单的 id 不能落入其他菜单事件分支。
+        for id in [
+            APP_PREVIEW_MENU_ID,
+            APP_WYSIWYG_MENU_ID,
+            APP_EXPORT_SUBMENU_ID,
+            APP_EXPORT_PDF_MENU_ID,
+            APP_EXPORT_DOCX_MENU_ID,
+        ] {
             assert!(!id.starts_with(APP_SYNTAX_MENU_PREFIX));
             assert!(!matches!(
                 id,
@@ -1208,6 +1278,9 @@ mod tests {
             command_of("open-containing-folder"),
             Some(APP_OPEN_CONTAINING_FOLDER_MENU_ID)
         );
+        // 两个导出格式各自固定映射到 Export 子菜单内的项，不与子菜单本身的 id 混用。
+        assert_eq!(command_of("export-pdf"), Some(APP_EXPORT_PDF_MENU_ID));
+        assert_eq!(command_of("export-docx"), Some(APP_EXPORT_DOCX_MENU_ID));
         assert_eq!(
             command_of("fill-column-sequence"),
             Some(APP_FILL_COLUMN_SEQUENCE_MENU_ID)

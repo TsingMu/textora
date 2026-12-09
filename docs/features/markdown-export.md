@@ -2,7 +2,7 @@
 
 > 状态：已完成（2026-11-02；自动化、原生PDF/浏览器DOCX样例及兼容渲染验证）；2026-11-02；用户明确要求立即实施 PDF，并追加 Word doc/docx（选用可编辑 DOCX）。
 
-- FR-1：Markdown 工具栏的 `Export…` 菜单提供 PDF 和 Word (.docx)；源码、Preview、WYSIWYG 均可使用当前内容快照，包含未保存内容。
+- FR-1：macOS 原生 `File > Export` 提供 PDF (.pdf)… 和 Word (.docx)…（T07-08 起取代原工具栏 `Export…` 菜单）；源码、Preview、WYSIWYG 均可使用当前内容快照，包含未保存内容。
 - FR-2：PDF 复用 Preview HTML/样式，由 macOS 原生分页为 A4；仅导出文档，不含源码、工具栏和通知，浅色纸张，长文本换行，保留表格与表头样式，跨页排版由系统 WebKit 处理，不保证续页重复表头。
 - FR-3：DOCX 保留可编辑标题、段落、常用文字格式、列表、引用、代码块和表格；字体/颜色接近 Preview，Word 分页可不同。Mermaid 转为本地图片；不输出假 .doc 文件。
 - FR-4：本地渲染 Mermaid 完成后才导出；渲染错误明确反馈，不悄悄漏掉图。继承 Preview 的 HTML/图片/链接安全边界，不加载用户远程资源。

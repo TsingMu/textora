@@ -401,6 +401,7 @@ function App() {
     saveAvailable: boolean;
     saveAsAvailable: boolean;
     folderPath: string | null;
+    exportAvailable: boolean;
     viewLanguage: "markdown" | "mermaid" | null;
     columnSequenceTarget: ColumnSequenceTarget | null;
     fenceFormatTarget: FenceFormatMenuTarget | null;
@@ -2249,11 +2250,22 @@ function App() {
     }
   }
 
-  async function handleMarkdownExport(format: "pdf" | "docx") {
+  async function handleMarkdownExport(
+    format: "pdf" | "docx",
+    target: { tabId: string; documentId: string },
+  ) {
     if (busyRef.current || exportInFlightRef.current) return;
-    const tab = tabSessionRef.current.tabs.find((item) => item.tabId === tabSessionRef.current.activeTabId);
-    const doc = sessionRef.current;
-    if (!tab || effectiveDocumentLanguage(doc.path, doc.displayName, tab.syntaxMode) !== "markdown") return;
+    const state = tabSessionRef.current;
+    const tab = state.tabs.find((item) => item.tabId === target.tabId);
+    const doc = tab?.document;
+    // 发起前复核目标仍是活动标签的同一 Markdown 文档；内容与名称取自这一份快照。
+    if (
+      !tab ||
+      state.activeTabId !== target.tabId ||
+      !doc ||
+      doc.id !== target.documentId ||
+      effectiveDocumentLanguage(doc.path, doc.displayName, tab.syntaxMode) !== "markdown"
+    ) return;
     exportInFlightRef.current = true;
     setExportBusy(true);
     setExportNotice(format === "pdf" ? "Preparing PDF…" : "Preparing Word document…");
@@ -2562,6 +2574,20 @@ function App() {
                 documentId: context.documentId,
                 path: context.folderPath,
               });
+            } else if (
+              (payload.command === "export-pdf" || payload.command === "export-docx") &&
+              context.exportAvailable &&
+              effectiveDocumentLanguage(
+                document.path,
+                document.displayName,
+                state.tabs.find((item) => item.tabId === context.tabId)?.syntaxMode ??
+                  "plain-text",
+              ) === "markdown"
+            ) {
+              void handleMarkdownExport(
+                payload.command === "export-pdf" ? "pdf" : "docx",
+                { tabId: context.tabId, documentId: context.documentId },
+              );
             } else if (payload.command === "fill-column-sequence") {
               if (context.columnSequenceTarget !== null && !document.readOnly) {
                 editorRef.current?.fillColumnBlockSequence(context.columnSequenceTarget);
@@ -2612,6 +2638,8 @@ function App() {
   const menuTabId = tabSession.activeTabId;
   const menuDocumentId = session.id;
   const menuFolderPath = busy ? null : session.path;
+  // 只读文档可导出；未保存编辑一并进入快照，源码、Preview 与 WYSIWYG 共用此入口。
+  const menuExportAvailable = !busy && activeLanguage === "markdown";
   const mermaidPreviewOpen = activeTab?.mermaidPreviewOpen ?? false;
   const menuViewLanguage =
     activeLanguage === "markdown" || activeLanguage === "mermaid" ? activeLanguage : null;
@@ -2653,12 +2681,13 @@ function App() {
           saveAvailable: canSave,
           saveAsAvailable: canSaveAs,
           folderPath: menuFolderPath,
+          exportAvailable: menuExportAvailable,
           viewLanguage: menuViewLanguage,
           columnSequenceTarget: menuColumnSequenceTarget,
           fenceFormatTarget: menuFenceFormatTarget,
         };
     void syncEditorMenu(revision, !busy, canSave, canSaveAs, menuFolderPath !== null,
-      menuColumnSequenceTarget !== null, menuFenceFormatTarget !== null, {
+      menuExportAvailable, menuColumnSequenceTarget !== null, menuFenceFormatTarget !== null, {
       previewAvailable: menuPreviewAvailable,
       wysiwygAvailable: menuWysiwygAvailable,
       previewChecked: menuPreviewChecked,
@@ -2675,6 +2704,7 @@ function App() {
     menuTabId,
     menuDocumentId,
     menuFolderPath,
+    menuExportAvailable,
     menuViewLanguage,
     menuPreviewAvailable,
     menuWysiwygAvailable,
@@ -2925,17 +2955,6 @@ function App() {
             </span>
             <span>Textora</span>
           </div>
-          {activeLanguage === "markdown" && (
-            <select className="preview-toggle markdown-export-select" value="" disabled={busy}
-              aria-label="Export Markdown preview" onChange={(event) => {
-                const format = event.currentTarget.value;
-                if (format === "pdf" || format === "docx") void handleMarkdownExport(format);
-              }}>
-              <option value="" disabled>Export…</option>
-              <option value="pdf">PDF (.pdf)…</option>
-              <option value="docx">Word (.docx)…</option>
-            </select>
-          )}
         </div>
         <div className="backend-state" aria-live="polite">
           <span

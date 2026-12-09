@@ -22,7 +22,7 @@
 | [T07-05](T07-05-mermaid-preview/TASK.md) | Mermaid 标签的 `View > Preview` 连接其独立预览 | 04 · complete · [RESULT](T07-05-mermaid-preview/RESULT.md) |
 | [T07-06](T07-06-column-sequence/TASK.md) | `Edit > Fill Column Sequence` 从当前选择填充序列 | 05 · complete · [RESULT](T07-06-column-sequence/RESULT.md) |
 | [T07-07](T07-07-format-code-block/TASK.md) | `Edit > Format Code Block` 格式化当前 fenced code block | 04、06 · complete · [RESULT](T07-07-format-code-block/RESULT.md) |
-| T07-08 | `File > Export` 提供当前 Markdown 的 PDF 和 Word 导出入口 | 04 · draft |
+| [T07-08](T07-08-markdown-export/TASK.md) | `File > Export` 提供当前 Markdown 的 PDF 和 Word 导出入口 | 04 · complete · [RESULT](T07-08-markdown-export/RESULT.md) |
 | T07-09 | 移除残余工具栏布局并做组合验收 | 01～08 已确认 · draft |
 
-01～07 已完成。其余子任务依据已交付的桥接和对应功能规格逐项准入。父模块验收覆盖 SPEC AC-1～AC-5、前后端全量检查及 macOS release 实机。关闭保护、全屏、窗口拖动和既有原生 `View` 偏好纳入组合回归。
+01～08 已完成。T07-09 待细化。父模块验收覆盖 SPEC AC-1～AC-5、前后端全量检查及 macOS release 实机。关闭保护、全屏、窗口拖动和既有原生 `View` 偏好纳入组合回归。

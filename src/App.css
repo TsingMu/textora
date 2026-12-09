@@ -1032,32 +1032,6 @@ textarea {
   gap: 14px;
 }
 
-.preview-toggle {
-  padding: 4px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  background: var(--surface-raised);
-  color: #3b352e;
-  font-size: 12px;
-  cursor: pointer;
-  transition: border-color 0.12s ease;
-}
-
-.preview-toggle:hover:not(:disabled) {
-  border-color: var(--accent);
-}
-
-.preview-toggle:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.preview-toggle.is-active {
-  border-color: rgba(185, 87, 50, 0.45);
-  background: #f8e8df;
-  color: var(--accent);
-}
-
 .save-as-dialog {
   width: min(360px, 86vw);
 }
@@ -1410,25 +1384,6 @@ textarea {
     color: #cfc6b8;
   }
 
-  .preview-toggle {
-    border-color: #5a5046;
-    background: #302b26;
-    color: #eee5da;
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.025);
-  }
-
-  .preview-toggle:hover:not(:disabled) {
-    border-color: #d98a65;
-    background: #3a3029;
-  }
-
-  .preview-toggle:disabled {
-    opacity: 1;
-    border-color: #3a352f;
-    background: #25221f;
-    color: #6f675e;
-  }
-
   .cm-editor {
     color: #e5dfd5;
     background: var(--surface-raised);
@@ -1484,12 +1439,6 @@ textarea {
   .cm-editor .tok-invalid,
   .cm-editor .tok-deleted {
     color: var(--syntax-invalid);
-  }
-
-  .preview-toggle.is-active {
-    border-color: rgba(255, 184, 108, 0.56);
-    background: rgba(255, 184, 108, 0.16);
-    color: #ffd6b0;
   }
 
   .markdown-preview-pane {
@@ -1723,11 +1672,4 @@ textarea {
   #markdown-export-root tr { break-inside: avoid; page-break-inside: avoid; }
   #markdown-export-root .markdown-mermaid-preview { overflow: visible; break-inside: avoid; }
   #markdown-export-root svg { max-width: 100%; max-height: 240mm; }
-}
-
-/* Keep the export menu reachable at the existing 720px minimum width. */
-@media screen and (max-width: 980px) {
-  .backend-state, .toolbar .brand { display: none; }
-  .toolbar { gap: 6px; }
-  .toolbar button, .toolbar select { padding-left: 8px; padding-right: 8px; }
 }

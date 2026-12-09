@@ -12,6 +12,12 @@
 
 ## 最近完成
 
+### T07-08：将 Markdown 导出迁入 macOS File 菜单
+
+- **状态**：已完成 · 2026-12-09 开始并完成
+- **TASK / RESULT**：[实施与验收计划](T07-native-editor-menu/T07-08-markdown-export/TASK.md) / [验收与复核](T07-native-editor-menu/T07-08-markdown-export/RESULT.md)
+- **结果与验证**：原生 File 菜单导出 PDF 和 DOCX，输出包含未保存编辑。806 项前端、195 项 Rust 测试及 macOS release 实机验收通过。
+
 ### T10：从 File 菜单打开当前文件所在文件夹
 
 - **状态**：已完成 · 2026-12-09 开始并完成
@@ -23,9 +29,3 @@
 - **状态**：已完成 · 2026-12-09 开始并完成
 - **TASK / RESULT**：[实施与验收计划](T09-open-containing-folder/TASK.md) / [验收与复核](T09-open-containing-folder/RESULT.md)
 - **结果与验证**：文件标签右键打开对应的 Finder 目录，菜单项以底色提示焦点。798 项前端、195 项 Rust 测试及 macOS release 实机验收通过。
-
-### T07-07：将代码块格式化迁入 macOS Edit 菜单
-
-- **状态**：已完成 · 2026-12-09 开始并完成
-- **TASK / RESULT**：[实施与验收计划](T07-native-editor-menu/T07-07-format-code-block/TASK.md) / [验收与复核](T07-native-editor-menu/T07-07-format-code-block/RESULT.md)
-- **结果与验证**：从原生 Edit 菜单格式化当前 Markdown 代码块，目标失效时丢弃旧命令和结果。795 项前端、193 项 Rust 测试及 macOS release 实机验收通过。
