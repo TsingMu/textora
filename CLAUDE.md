@@ -4,9 +4,9 @@
 
 ## 当前任务
 
-「实现当前任务」「继续当前任务」「开始下一任务」「验收当前任务」「继续下一步」和 `/current-task` 统一交给项目级 `current-task` Skill，由它选择任务、检查状态门禁或恢复进度。
+「实现当前任务」「继续当前任务」「开始下一任务」「验收当前任务」「继续下一步」和 `/current-task` 由项目级 `current-task` Skill 从 `docs/tasks/current.md` 定位任务、检查状态门禁或恢复进度。已指定 TASK 路径时，直接调用 `/csf-implement <TASK 路径>`，并遵守 `AGENTS.md` 的状态门禁。
 
-按 CSF 2.0 实施、验证并写 RESULT。必要验收通过后，把当前进度更新为「待 Codex 确认」，任务仍处于「进行中」。将 RESULT 交给 Codex 确认后结束本次交接。
+计划内任务的编码、审查修复、补验和 RESULT 一律由 `csf-implement` 处理。通过 `current-task` 选中任务并核对状态后，在同一会话调用 `csf-implement`，传入选定的 TASK 路径。恢复时从 `current.md` 的下一动作和已有 RESULT 继续。必要验收通过后，将 RESULT 链接和「待 Codex 确认」记入进行中任务，再交给 Codex 确认。
 
 ## Compact Instructions
 
