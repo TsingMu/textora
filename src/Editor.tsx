@@ -23,7 +23,7 @@ import { defaultKeymap, historyKeymap, isolateHistory } from "@codemirror/comman
 import { acceptCompletion, closeCompletion } from "@codemirror/autocomplete";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { safeLanguageExtension } from "./languageExtensions";
 import type { LanguageMode } from "./languageRecognition";
 import {
@@ -49,6 +49,11 @@ export type ColumnSequenceTarget = {
   token: symbol;
 };
 
+export type FenceFormatMenuTarget = {
+  scope: string;
+  token: symbol;
+};
+
 type EditorProps = {
   content: string;
   disabled?: boolean;
@@ -56,6 +61,8 @@ type EditorProps = {
   onChange: (content: string) => void;
   columnSequenceScope?: string;
   onColumnSequenceTarget?: (target: ColumnSequenceTarget | null) => void;
+  fenceFormatScope?: string | null;
+  onFenceFormatTarget?: (target: FenceFormatMenuTarget | null) => void;
   /** 源码区主动滚动时回调当前顶部可见源码行（0-based）；无法确定时为 `null`。 */
   onScroll?: (topLine: number | null) => void;
   /** 主选择 head 的 1-based 行列快照；挂载与选择/文档变化时通知，同值去重，卸载时为 `null`。 */
@@ -72,8 +79,9 @@ export type EditorHandle = {
    * 编辑器视图在等待期间被卸载或重挂（如进入 WYSIWYG）时同样中止，返回 `changed-during-format`。
    */
   formatFence: (
-    canApply?: () => boolean,
-  ) => Promise<FenceFormatFailure | { kind: "unavailable" } | null>;
+    target: FenceFormatMenuTarget,
+    canApply: () => boolean,
+  ) => Promise<FenceFormatFailure | null> | undefined;
   /** 程序滚动源码编辑区到指定 0-based 行的起始位置（预览→源码同步滚动使用）。 */
   scrollToSourceLine: (line: number) => void;
 };
@@ -403,11 +411,16 @@ export async function formatFenceInEditorView(
     text: view.state.doc.toString(),
     cursor: view.state.selection.main.from,
   }));
+  const cursor = view.state.selection.main.from;
+  if (
+    view.state.doc !== state.doc ||
+    cursor < target.contentFrom || cursor >= target.contentTo ||
+    view.state.readOnly || (canApply !== undefined && !canApply())
+  ) {
+    return { kind: "changed-during-format" };
+  }
   if (outcome.kind !== "applied") {
     return outcome;
-  }
-  if (canApply !== undefined && !canApply()) {
-    return { kind: "changed-during-format" };
   }
   view.dispatch({
     changes: {
@@ -418,6 +431,7 @@ export async function formatFenceInEditorView(
     selection: EditorSelection.cursor(outcome.contentFrom),
     scrollIntoView: true,
     userEvent: `format.${outcome.language}`,
+    annotations: isolateHistory.of("full"),
   });
   return null;
 }
@@ -577,6 +591,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   {
     content, disabled = false, language, onChange, onScroll, onCursorPosition,
     columnSequenceScope, onColumnSequenceTarget,
+    fenceFormatScope = null, onFenceFormatTarget,
     wordWrapEnabled = true, columnRulerVisible = true,
   },
   ref,
@@ -588,6 +603,9 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   const onColumnSequenceTargetRef = useRef(onColumnSequenceTarget);
   const appliedSequenceScopeRef = useRef(columnSequenceScope);
   const sequenceTargetRef = useRef<ColumnSequenceTarget | null>(null);
+  const onFenceFormatTargetRef = useRef(onFenceFormatTarget);
+  const appliedFenceFormatScopeRef = useRef({ scope: fenceFormatScope });
+  const fenceFormatTargetRef = useRef<FenceFormatMenuTarget | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const isSyncingContentRef = useRef(false);
   const lastPositionKeyRef = useRef<string | null>(null);
@@ -605,6 +623,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   onScrollRef.current = onScroll;
   onCursorPositionRef.current = onCursorPosition;
   onColumnSequenceTargetRef.current = onColumnSequenceTarget;
+  onFenceFormatTargetRef.current = onFenceFormatTarget;
   languageRef.current = language;
 
   // 状态栏行列快照：只从当前编辑器状态派生；同值不重复通知，避免无关更新触发 React 状态写入。
@@ -636,6 +655,16 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     onColumnSequenceTargetRef.current?.(target);
   }
 
+  function reportFenceFormatTarget(state: EditorState | null) {
+    const { scope } = appliedFenceFormatScopeRef.current;
+    const target = scope !== null && state !== null && !state.readOnly
+      ? { scope, token: Symbol() }
+      : null;
+    if (fenceFormatTargetRef.current === null && target === null) return;
+    fenceFormatTargetRef.current = target;
+    onFenceFormatTargetRef.current?.(target);
+  }
+
   useImperativeHandle(ref, () => ({
     fillColumnBlockSequence(target) {
       const view = viewRef.current;
@@ -646,16 +675,22 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       if (applied) view.focus();
       return applied;
     },
-    formatFence(canApply?: () => boolean) {
+    formatFence(target, canApply) {
       const view = viewRef.current;
-      if (view === null || languageRef.current !== "markdown") {
-        return Promise.resolve({ kind: "unavailable" as const });
+      const scope = appliedFenceFormatScopeRef.current;
+      if (
+        view === null || view.state.readOnly || languageRef.current !== "markdown" ||
+        fenceFormatTargetRef.current?.token !== target.token
+      ) {
+        return undefined;
       }
-      // 等待期间视图被卸载或重挂（进入/退出 WYSIWYG）时，捕获的旧视图已销毁，必须中止提交。
       return formatFenceInEditorView(
         view,
-        () => viewRef.current === view && (canApply?.() ?? true),
-      );
+        () => viewRef.current === view && appliedFenceFormatScopeRef.current === scope && canApply(),
+      ).then((result) => {
+        if (result === null && viewRef.current === view) view.focus();
+        return result;
+      });
     },
     scrollToSourceLine(line: number) {
       const view = viewRef.current;
@@ -708,6 +743,13 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
           ) {
             reportColumnSequenceTarget(update.state);
           }
+          if (
+            update.docChanged ||
+            update.startState.selection.main.from !== update.state.selection.main.from ||
+            update.startState.readOnly !== update.state.readOnly
+          ) {
+            reportFenceFormatTarget(update.state);
+          }
           if (update.docChanged && !isSyncingContentRef.current) {
             onChangeRef.current(update.state.doc.toString());
           }
@@ -749,6 +791,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     // 挂载即报告初始位置，供状态栏直接显示当前选择。
     reportCursorPosition(view.state);
     reportColumnSequenceTarget(view.state);
+    reportFenceFormatTarget(view.state);
 
     // 源码区主动滚动时计算顶部可见源码行（0-based）并回调；节流交给调用方（App 的 rAF）。
     const handleScroll = () => {
@@ -768,6 +811,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       view.scrollDOM.removeEventListener("scroll", handleScroll);
       viewRef.current = null;
       reportColumnSequenceTarget(null);
+      reportFenceFormatTarget(null);
       view.destroy();
       // 卸载时清除调用方持有的陈旧位置（如进入 WYSIWYG）。
       lastPositionKeyRef.current = null;
@@ -792,7 +836,9 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     }
   }, [disabled]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const fenceScopeChanged = appliedFenceFormatScopeRef.current.scope !== fenceFormatScope;
+    if (fenceScopeChanged) appliedFenceFormatScopeRef.current = { scope: fenceFormatScope };
     const view = viewRef.current;
     if (!view) return;
 
@@ -803,7 +849,10 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       ? EditorSelection.create([view.state.selection.main])
       : undefined;
     const contentChanged = view.state.doc.toString() !== content;
-    if (!contentChanged && selection === undefined) return;
+    if (!contentChanged && selection === undefined) {
+      if (fenceScopeChanged) reportFenceFormatTarget(view.state);
+      return;
+    }
 
     isSyncingContentRef.current = true;
     try {
@@ -815,7 +864,8 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     } finally {
       isSyncingContentRef.current = false;
     }
-  }, [content, columnSequenceScope]);
+    if (fenceScopeChanged) reportFenceFormatTarget(view.state);
+  }, [content, columnSequenceScope, fenceFormatScope]);
 
   // 语言扩展随活动标签的 LanguageMode 重配置；普通文本/加载失败时不挂任何语言扩展。
   // Markdown 额外挂 opening fence 语言候选 completion 与 Tab 确认键。

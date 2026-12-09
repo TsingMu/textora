@@ -59,6 +59,7 @@ const tauriEventMock = vi.hoisted(() => ({
     saveAvailable: false,
     saveAsAvailable: false,
     fillColumnSequenceAvailable: false,
+    formatCodeBlockAvailable: false,
     viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
   },
   unlisten: vi.fn(),
@@ -177,6 +178,7 @@ const prettierGate = vi.hoisted(() => {
   };
   type Gate = {
     started: Deferred;
+    calls: number;
     released: Deferred;
     completed: Deferred;
   };
@@ -193,12 +195,16 @@ const prettierGate = vi.hoisted(() => {
       active?.released.resolve();
       active = {
         started: deferred(),
+        calls: 0,
         released: deferred(),
         completed: deferred(),
       };
     },
     release() {
       active?.released.resolve();
+    },
+    startedCount() {
+      return active?.calls ?? 0;
     },
     waitUntilStarted() {
       return active?.started.promise ?? Promise.resolve();
@@ -215,6 +221,7 @@ const prettierGate = vi.hoisted(() => {
       if (gate === null) {
         return operation();
       }
+      gate.calls += 1;
       gate.started.resolve();
       await gate.released.promise;
       try {
@@ -365,6 +372,11 @@ function dispatchColumnSequenceMenu(revision = tauriEventMock.editorMenu.revisio
   tauriEventMock.editorMenuHandler?.({ command: "fill-column-sequence", revision });
 }
 
+function dispatchFormatMenu(revision = tauriEventMock.editorMenu.revision) {
+  expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
+  tauriEventMock.editorMenuHandler?.({ command: "format-code-block", revision });
+}
+
 function dispatchPreviewMenu(revision = tauriEventMock.editorMenu.revision) {
   expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
   tauriEventMock.editorMenuHandler?.({ command: "preview", revision });
@@ -409,6 +421,7 @@ function resetTauriWindowMock() {
     saveAvailable: false,
     saveAsAvailable: false,
     fillColumnSequenceAvailable: false,
+    formatCodeBlockAvailable: false,
     viewMode: { previewAvailable: false, wysiwygAvailable: false, previewChecked: false, wysiwygChecked: false },
   };
   tauriEventMock.unlisten.mockReset();
@@ -7093,12 +7106,14 @@ describe("App Format", () => {
     });
   }
 
-  it("shows Format for a markdown document but not for plain text", async () => {
+  it("enables Format Code Block for Markdown and removes the toolbar button", async () => {
     await act(async () => root.render(<App />));
     expect(container.querySelector(".format-fence-button")).toBeNull();
 
+    expect(tauriEventMock.editorMenu.formatCodeBlockAvailable).toBe(false);
     await openMarkdown("# title\n");
-    expect(container.querySelector(".format-fence-button")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.formatCodeBlockAvailable).toBe(true);
+    expect(container.querySelector(".format-fence-button")).toBeNull();
   });
 
   it("auto-closes a markdown opening fence with an info string from the app editor", async () => {
@@ -7125,14 +7140,14 @@ describe("App Format", () => {
     expect(view?.state.doc.toString()).toBe("```json\n\n```");
   });
 
-  it("hides Format while WYSIWYG is active", async () => {
+  it("disables Format Code Block while WYSIWYG is active", async () => {
     await act(async () => root.render(<App />));
     await openMarkdown("# title\n");
 
     await act(async () => {
       dispatchWysiwygMenu();
     });
-    expect(container.querySelector(".format-fence-button")).toBeNull();
+    expect(tauriEventMock.editorMenu.formatCodeBlockAvailable).toBe(false);
     expect(container.querySelector('[aria-label="Markdown WYSIWYG editor"]')).not.toBeNull();
   });
 
@@ -7140,9 +7155,7 @@ describe("App Format", () => {
     await act(async () => root.render(<App />));
     await openMarkdown("# title\n", true);
 
-    expect(
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.disabled,
-    ).toBe(true);
+    expect(tauriEventMock.editorMenu.formatCodeBlockAvailable).toBe(false);
   });
 
   it("shows an unsupported-language notice and leaves the document unchanged", async () => {
@@ -7157,7 +7170,7 @@ describe("App Format", () => {
     });
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
 
     const notice = container.querySelector(".notice-format-fence");
@@ -7168,23 +7181,112 @@ describe("App Format", () => {
     expect(view?.state.doc.toString()).toBe(content);
   });
 
-  it("formats a closed json fence through the Format button without a notice", async () => {
-    const content = '```json\n{"a": 1}\n```';
+  it.each([false, true])("formats only the selected JSON fence and isolates undo (Preview: %s)", async (preview) => {
+    const fence = '```json\n{"a": 1}\n```';
+    const content = `${fence}\n\n${fence}`;
+    const formatted = `${fence}\n\n` + '```json\n{\n  "a": 1\n}\n```';
     await act(async () => root.render(<App />));
     await openMarkdown(content);
-
-    const editable = container.querySelector<HTMLElement>(".cm-content");
-    const view = editable === null ? null : EditorView.findFromDOM(editable);
+    if (preview) {
+      await act(async () => dispatchPreviewMenu());
+      expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
+    }
+    const view = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
     await act(async () => {
-      view?.dispatch({ selection: EditorSelection.cursor(content.indexOf("{")) });
+      view.dispatch({ selection: EditorSelection.cursor(content.lastIndexOf("{")) });
     });
-
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
-    });
-
+    await act(async () => dispatchFormatMenu());
     expect(container.querySelector(".notice-format-fence")).toBeNull();
-    expect(view?.state.doc.toString()).toBe('```json\n{\n  "a": 1\n}\n```');
+    expect(view.state.doc.toString()).toBe(formatted);
+
+    await act(async () => {
+      view.dispatch({ changes: { from: view.state.selection.main.from, insert: "!" }, userEvent: "input.type" });
+      expect(undo(view)).toBe(true);
+      expect(view.state.doc.toString()).toBe(formatted);
+      expect(undo(view)).toBe(true);
+      expect(view.state.doc.toString()).toBe(content);
+    });
+  });
+
+  it("rejects a queued Format Code Block event as soon as the cursor moves to another fence", async () => {
+    const fence = '```json\n{"a": 1}\n```';
+    const content = `${fence}\n\n${fence}`;
+    await act(async () => root.render(<App />));
+    await openMarkdown(content);
+    const view = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => {
+      view.dispatch({ selection: EditorSelection.cursor(content.indexOf("{")) });
+    });
+    const stale = tauriEventMock.editorMenu.revision;
+    await act(async () => {
+      view.dispatch({ selection: EditorSelection.cursor(content.lastIndexOf("{")) });
+      dispatchFormatMenu(stale);
+    });
+    expect(tauriEventMock.editorMenu.revision).toBeGreaterThan(stale);
+    expect(view.state.doc.toString()).toBe(content);
+    expect(container.querySelector(".notice-format-fence")).toBeNull();
+  });
+
+  it.each([false, true])("discards a result after moving to an identical fence (changed document: %s)", async (editDocument) => {
+    const fence = "```js\nconst a={b:1}\n```";
+    const content = `${fence}\n\n${fence}`;
+    await act(async () => root.render(<App />));
+    await openMarkdown(content);
+    const view = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => {
+      view.dispatch({ selection: EditorSelection.cursor(content.indexOf("const")) });
+    });
+    prettierGate.arm();
+    const revision = tauriEventMock.editorMenu.revision;
+    await act(async () => {
+      dispatchFormatMenu(revision);
+      dispatchFormatMenu(revision);
+    });
+    await prettierGate.waitUntilStarted();
+    expect(tauriEventMock.editorMenu.formatCodeBlockAvailable).toBe(false);
+    const edited = editDocument ? `# Draft\n${content}` : content;
+    await act(async () => {
+      view.dispatch({
+        changes: editDocument ? { from: 0, insert: "# Draft\n" } : undefined,
+        selection: EditorSelection.cursor(edited.lastIndexOf("const")),
+      });
+      dispatchFormatMenu();
+    });
+    await act(async () => {
+      prettierGate.release();
+      await prettierGate.waitUntilCompleted();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(prettierGate.startedCount()).toBe(1);
+    expect(view.state.doc.toString()).toBe(edited);
+    expect(tauriEventMock.editorMenu.formatCodeBlockAvailable).toBe(true);
+    expect(container.querySelector(".notice-format-fence")?.textContent).toContain("Nothing was changed.");
+  });
+
+  it("drops a delayed format result after entering Preview and returning to source", async () => {
+    const content = "```js\nconst a={b:1}\n```";
+    await act(async () => root.render(<App />));
+    await openMarkdown(content);
+    const view = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => {
+      view.dispatch({ selection: EditorSelection.cursor(content.indexOf("const")) });
+    });
+    prettierGate.arm();
+    await act(async () => dispatchFormatMenu());
+    await prettierGate.waitUntilStarted();
+    await act(async () => dispatchPreviewMenu());
+    expect(container.querySelector(".markdown-preview-pane")).not.toBeNull();
+    await act(async () => dispatchPreviewMenu());
+    expect(container.querySelector(".markdown-preview-pane")).toBeNull();
+
+    await act(async () => {
+      prettierGate.release();
+      await prettierGate.waitUntilCompleted();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(view.state.doc.toString()).toBe(content);
+    expect(container.querySelector(".notice-format-fence")).toBeNull();
+    expect(tauriEventMock.editorMenu.formatCodeBlockAvailable).toBe(true);
   });
 
   it("shows a non-blocking notice and leaves the document unchanged when the cursor is not in a closed json fence", async () => {
@@ -7193,7 +7295,7 @@ describe("App Format", () => {
     await openMarkdown(content);
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
 
     const notice = container.querySelector(".notice-format-fence");
@@ -7215,7 +7317,7 @@ describe("App Format", () => {
     await openMarkdown("```json\n{}\n```");
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
     expect(container.querySelector(".notice-format-fence")).not.toBeNull();
 
@@ -7231,7 +7333,7 @@ describe("App Format", () => {
     await openMarkdown("```json\n{}\n```");
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
     expect(container.querySelector(".notice-format-fence")).not.toBeNull();
 
@@ -7268,7 +7370,7 @@ describe("App Format", () => {
     // 格式化器异步等待期间切换回内容相同的 Untitled 标签。
     prettierGate.arm();
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
     await prettierGate.waitUntilStarted();
     await act(async () => {
@@ -7342,7 +7444,7 @@ describe("App Format", () => {
     // 格式化器异步等待期间触发保存；保存写入挂起未完成时格式化返回。
     prettierGate.arm();
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
     await prettierGate.waitUntilStarted();
     await act(async () => {
@@ -7430,7 +7532,7 @@ describe("App Format", () => {
       dispatchOpenMenu();
     });
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
     expect(container.querySelector(".notice-format-fence")).not.toBeNull();
 
@@ -9464,10 +9566,10 @@ describe("App syntax mode menu", () => {
     await emitSyntaxMode("markdown");
     expect(statusLanguage()).toBe("Markdown");
     expect(tauriEventMock.editorMenu.viewMode.previewAvailable).toBe(true);
-    expect(container.querySelector(".format-fence-button")).not.toBeNull();
+    expect(tauriEventMock.editorMenu.formatCodeBlockAvailable).toBe(true);
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
     expect(view?.state.doc.toString()).toContain(
       "const value = { ok: true };",
@@ -9547,7 +9649,7 @@ describe("App syntax mode menu", () => {
 
     prettierGate.arm();
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
     await prettierGate.waitUntilStarted();
     await emitSyntaxMode("plain-text");
@@ -9558,7 +9660,7 @@ describe("App syntax mode menu", () => {
     });
 
     expect(view?.state.doc.toString()).toBe(content);
-    expect(container.querySelector(".format-fence-button")).toBeNull();
+    expect(tauriEventMock.editorMenu.formatCodeBlockAvailable).toBe(false);
     expect(container.querySelector(".notice-format-fence")).toBeNull();
   });
 
@@ -9577,7 +9679,7 @@ describe("App syntax mode menu", () => {
     });
     await emitSyntaxMode("markdown");
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".format-fence-button")?.click();
+      dispatchFormatMenu();
     });
     expect(container.querySelector(".notice-format-fence")).not.toBeNull();
 

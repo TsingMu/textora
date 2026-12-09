@@ -21,7 +21,7 @@ import {
   updateDocumentContent,
   type DocumentSession,
 } from "./documentSession";
-import { Editor, type ColumnSequenceTarget, type EditorHandle } from "./Editor";
+import { Editor, type ColumnSequenceTarget, type EditorHandle, type FenceFormatMenuTarget } from "./Editor";
 import type { FenceFormatFailure } from "./fenceFormatting";
 import { MarkdownWysiwygEditor } from "./MarkdownWysiwygEditor";
 import {
@@ -380,6 +380,7 @@ function App() {
     saveAsAvailable: boolean;
     viewLanguage: "markdown" | "mermaid" | null;
     columnSequenceTarget: ColumnSequenceTarget | null;
+    fenceFormatTarget: FenceFormatMenuTarget | null;
   } | null>(null);
   const sessionRef = useRef(session);
   const tabSessionRef = useRef(tabSession);
@@ -396,6 +397,9 @@ function App() {
   const [columnSequenceTarget, setColumnSequenceTarget] = useState<ColumnSequenceTarget | null>(null);
   // 格式化异步等待期间保持 true：防止重复触发；派发前校验闭包读取其快照判断锁定状态。
   const formatInFlightRef = useRef(false);
+  const [formatInFlight, setFormatInFlight] = useState(false);
+  const [fenceFormatTarget, setFenceFormatTarget] = useState<FenceFormatMenuTarget | null>(null);
+  const formatViewEpochRef = useRef(Symbol());
   const editorLockedRef = useRef(false);
   const wysiwygContextRef = useRef({
     tabId: tabSession.activeTabId, documentId: session.id,
@@ -1063,12 +1067,6 @@ function App() {
     setFormatSettingsOpen(false);
     setMixedLineEndingConfirmed(session.lineEnding !== "mixed");
   }, [session.id, session.encoding, session.lineEnding]);
-
-  // 把 Format 提示绑定到活动文档及其有效语言：切换标签、Syntax、另存为或文档替换时清除，
-  // 避免旧 Markdown 操作的提示残留到其他标签或格式。
-  useEffect(() => {
-    setFormatNotice(null);
-  }, [session.id, session.path, activeSyntaxMode]);
 
   // 窗口关闭拦截 + 聚焦缺失检查（合并到同一 effect 以共享一次 dynamic import）。
   useEffect(() => {
@@ -2167,53 +2165,24 @@ function App() {
     }
   }
 
-  async function handleFormatClick() {
-    if (!canEdit || session.readOnly || formatInFlightRef.current) {
-      return;
-    }
-    // 格式化器经动态导入异步加载：等待期间标签/文档身份、内容或可编辑状态都可能变化。
-    // 捕获发起时的上下文，在事务提交前校验仍指向同一可编辑文档，失配按 changed-during-format
-    // 中止，避免把结果写入切换后的标签，或让保存/只读转换期间的格式化内容绕过脏标记。
-    const formatTabId = tabSessionRef.current.activeTabId;
-    const formatDocumentId = session.id;
-    const formatContextIsActive = () => {
-      const current = tabSessionRef.current;
-      const tab = current.tabs.find((item) => item.tabId === formatTabId);
-      return (
-        current.activeTabId === formatTabId &&
-        tab !== undefined &&
-        tab.document.id === formatDocumentId &&
-        effectiveDocumentLanguage(
-          tab.document.path,
-          tab.document.displayName,
-          tab.syntaxMode,
-        ) === "markdown"
-      );
-    };
+  async function handleFormatClick(target: FenceFormatMenuTarget) {
+    if (formatInFlightRef.current || editorLockedRef.current || busyRef.current) return;
+    const epoch = formatViewEpochRef.current;
+    const isCurrentView = () => formatViewEpochRef.current === epoch;
     formatInFlightRef.current = true;
     try {
-      const result = await editorRef.current?.formatFence(() => {
-        const tab = tabSessionRef.current.tabs.find(
-          (item) => item.tabId === formatTabId,
-        );
-        return (
-          formatContextIsActive() &&
-          tab !== undefined &&
-          !tab.document.readOnly &&
-          !editorLockedRef.current
-        );
-      });
-      // 标签切换本身已经清除了提示；迟到的旧操作不得把提示重新挂到新活动文档。
-      if (!formatContextIsActive()) {
-        return;
+      const pending = editorRef.current?.formatFence(target, () =>
+        isCurrentView() && !editorLockedRef.current && !busyRef.current,
+      );
+      if (pending === undefined) return;
+      setFormatInFlight(true);
+      const result = await pending;
+      if (isCurrentView()) {
+        setFormatNotice(result === null ? null : formatNoticeMessage(result));
       }
-      if (result === undefined || result === null || result.kind === "unavailable") {
-        setFormatNotice(null);
-        return;
-      }
-      setFormatNotice(formatNoticeMessage(result));
     } finally {
       formatInFlightRef.current = false;
+      setFormatInFlight(false);
     }
   }
 
@@ -2523,6 +2492,10 @@ function App() {
               if (context.columnSequenceTarget !== null && !document.readOnly) {
                 editorRef.current?.fillColumnBlockSequence(context.columnSequenceTarget);
               }
+            } else if (payload.command === "format-code-block") {
+              if (context.fenceFormatTarget !== null && !document.readOnly) {
+                void handleFormatClick(context.fenceFormatTarget);
+              }
             } else if (payload.command === "preview") {
               if (context.viewLanguage === "markdown") {
                 handleMarkdownPreviewToggle(context.tabId, context.documentId);
@@ -2581,6 +2554,18 @@ function App() {
     columnSequenceTarget?.scope === columnSequenceScope
       ? columnSequenceTarget
       : null;
+  const formatViewScope = activeLanguage === "markdown" && !markdownWysiwygOpen
+    ? JSON.stringify([menuTabId, menuDocumentId, session.path, markdownPreviewOpen])
+    : null;
+  const fenceFormatScope = !busy && !session.readOnly ? formatViewScope : null;
+  const menuFenceFormatTarget = !formatInFlight && fenceFormatScope !== null &&
+    fenceFormatTarget?.scope === fenceFormatScope
+    ? fenceFormatTarget
+    : null;
+  useLayoutEffect(() => {
+    formatViewEpochRef.current = Symbol();
+    setFormatNotice(null);
+  }, [formatViewScope]);
   useLayoutEffect(() => {
     if (!editorMenuArmed) return;
     const revision = ++editorMenuRevision;
@@ -2594,8 +2579,10 @@ function App() {
           saveAsAvailable: canSaveAs,
           viewLanguage: menuViewLanguage,
           columnSequenceTarget: menuColumnSequenceTarget,
+          fenceFormatTarget: menuFenceFormatTarget,
         };
-    void syncEditorMenu(revision, !busy, canSave, canSaveAs, menuColumnSequenceTarget !== null, {
+    void syncEditorMenu(revision, !busy, canSave, canSaveAs,
+      menuColumnSequenceTarget !== null, menuFenceFormatTarget !== null, {
       previewAvailable: menuPreviewAvailable,
       wysiwygAvailable: menuWysiwygAvailable,
       previewChecked: menuPreviewChecked,
@@ -2617,6 +2604,7 @@ function App() {
     menuPreviewChecked,
     menuWysiwygChecked,
     menuColumnSequenceTarget,
+    menuFenceFormatTarget,
   ]);
 
   // 恢复和现有模态结束后串行消费系统文件队列。revision 只表示“可能有新请求”；一次
@@ -2663,7 +2651,6 @@ function App() {
   const saveFileNameInvalid = invalidSaveFileName(saveAsPanel.fileName);
   const mixedSaveBlocked =
     session.lineEnding === "mixed" && !mixedLineEndingConfirmed;
-  const canEdit = !editorLocked;
   const markdownWysiwygVisible =
     activeLanguage === "markdown" && markdownWysiwygOpen;
   const markdownPreviewVisible =
@@ -2853,28 +2840,15 @@ function App() {
             <span>Textora</span>
           </div>
           {activeLanguage === "markdown" && (
-            <>
-              <select className="preview-toggle markdown-export-select" value="" disabled={busy}
-                aria-label="Export Markdown preview" onChange={(event) => {
-                  const format = event.currentTarget.value;
-                  if (format === "pdf" || format === "docx") void handleMarkdownExport(format);
-                }}>
-                <option value="" disabled>Export…</option>
-                <option value="pdf">PDF (.pdf)…</option>
-                <option value="docx">Word (.docx)…</option>
-              </select>
-              {!markdownWysiwygOpen && (
-                <button
-                  type="button"
-                  className="format-fence-button"
-                  onClick={handleFormatClick}
-                  disabled={!canEdit || session.readOnly}
-                  aria-label="Format the fenced code block at the cursor"
-                >
-                  Format
-                </button>
-              )}
-            </>
+            <select className="preview-toggle markdown-export-select" value="" disabled={busy}
+              aria-label="Export Markdown preview" onChange={(event) => {
+                const format = event.currentTarget.value;
+                if (format === "pdf" || format === "docx") void handleMarkdownExport(format);
+              }}>
+              <option value="" disabled>Export…</option>
+              <option value="pdf">PDF (.pdf)…</option>
+              <option value="docx">Word (.docx)…</option>
+            </select>
           )}
         </div>
         <div className="backend-state" aria-live="polite">
@@ -2982,6 +2956,8 @@ function App() {
                 onCursorPosition={setCursorPosition}
                 columnSequenceScope={columnSequenceScope}
                 onColumnSequenceTarget={setColumnSequenceTarget}
+                fenceFormatScope={fenceFormatScope}
+                onFenceFormatTarget={setFenceFormatTarget}
                 wordWrapEnabled={wordWrapEnabled}
                 columnRulerVisible={columnRulerVisible}
               />

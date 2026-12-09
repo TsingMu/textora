@@ -33,6 +33,7 @@ const MAIN_WINDOW_LABEL: &str = "main";
 const FILE_MENU_ID: &str = "textora-file";
 const EDIT_MENU_ID: &str = "textora-edit";
 const APP_FILL_COLUMN_SEQUENCE_MENU_ID: &str = "textora-fill-column-sequence";
+const APP_FORMAT_CODE_BLOCK_MENU_ID: &str = "textora-format-code-block";
 const APP_OPEN_MENU_ID: &str = "textora-open";
 const APP_SAVE_MENU_ID: &str = "textora-save";
 const APP_SAVE_AS_MENU_ID: &str = "textora-save-as";
@@ -40,13 +41,14 @@ const EDITOR_MENU_COMMAND_EVENT: &str = "textora-editor-menu-command";
 const APP_PREVIEW_MENU_ID: &str = "textora-preview";
 const APP_WYSIWYG_MENU_ID: &str = "textora-wysiwyg";
 /// 参与前端投影的原生菜单项及其固定命令。
-const EDITOR_MENU_COMMANDS: [(&str, &str); 6] = [
+const EDITOR_MENU_COMMANDS: [(&str, &str); 7] = [
     (APP_OPEN_MENU_ID, "open"),
     (APP_SAVE_MENU_ID, "save"),
     (APP_SAVE_AS_MENU_ID, "save-as"),
     (APP_PREVIEW_MENU_ID, "preview"),
     (APP_WYSIWYG_MENU_ID, "wysiwyg"),
     (APP_FILL_COLUMN_SEQUENCE_MENU_ID, "fill-column-sequence"),
+    (APP_FORMAT_CODE_BLOCK_MENU_ID, "format-code-block"),
 ];
 const APP_WORD_WRAP_MENU_ID: &str = "textora-word-wrap";
 const WORD_WRAP_CHANGED_EVENT: &str = "textora-word-wrap-changed";
@@ -216,6 +218,7 @@ struct EditorMenuProjection {
     save: bool,
     save_as: bool,
     fill_column_sequence: bool,
+    format_code_block: bool,
     view_mode: EditorViewMode,
 }
 
@@ -259,6 +262,9 @@ fn set_editor_menu_enabled(
     let fill_column_sequence =
         standard_editor_menu_item(app, EDIT_MENU_ID, APP_FILL_COLUMN_SEQUENCE_MENU_ID)
             .ok_or("Fill Column Sequence menu item is unavailable")?;
+    let format_code_block =
+        standard_editor_menu_item(app, EDIT_MENU_ID, APP_FORMAT_CODE_BLOCK_MENU_ID)
+            .ok_or("Format Code Block menu item is unavailable")?;
     let preview = view_toggle_menu_item(app, APP_PREVIEW_MENU_ID)
         .ok_or("Preview menu item is unavailable")?;
     let wysiwyg = view_toggle_menu_item(app, APP_WYSIWYG_MENU_ID)
@@ -272,6 +278,9 @@ fn set_editor_menu_enabled(
         .map_err(|error| error.to_string())?;
     fill_column_sequence
         .set_enabled(projection.fill_column_sequence)
+        .map_err(|error| error.to_string())?;
+    format_code_block
+        .set_enabled(projection.format_code_block)
         .map_err(|error| error.to_string())?;
     preview
         .set_checked(projection.view_mode.preview_checked)
@@ -290,7 +299,10 @@ fn set_editor_menu_enabled(
 
 /// 按固定 id 取出 File、Edit 的普通项或 View 的勾选项。
 fn editor_menu_item(app: &tauri::AppHandle, id: &str) -> Option<MenuItemKind<tauri::Wry>> {
-    if id == APP_FILL_COLUMN_SEQUENCE_MENU_ID {
+    if matches!(
+        id,
+        APP_FILL_COLUMN_SEQUENCE_MENU_ID | APP_FORMAT_CODE_BLOCK_MENU_ID
+    ) {
         return standard_editor_menu_item(app, EDIT_MENU_ID, id).map(MenuItemKind::MenuItem);
     }
     standard_editor_menu_item(app, FILE_MENU_ID, id)
@@ -324,6 +336,7 @@ fn sync_editor_menu(
     save_available: bool,
     save_as_available: bool,
     fill_column_sequence_available: bool,
+    format_code_block_available: bool,
     view_mode: EditorViewMode,
 ) {
     let projection = EditorMenuProjection {
@@ -332,6 +345,7 @@ fn sync_editor_menu(
         save: save_available,
         save_as: save_as_available,
         fill_column_sequence: fill_column_sequence_available,
+        format_code_block: format_code_block_available,
         view_mode,
     };
     let generation = app
@@ -556,6 +570,13 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
         false,
         Some("CmdOrCtrl+Alt+N"),
     )?;
+    let format_code_block_item = MenuItem::with_id(
+        app_handle,
+        APP_FORMAT_CODE_BLOCK_MENU_ID,
+        "Format Code Block",
+        false,
+        None::<&str>,
+    )?;
     let preview_item = CheckMenuItem::with_id(
         app_handle,
         APP_PREVIEW_MENU_ID,
@@ -658,6 +679,7 @@ fn build_app_menu(app_handle: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wr
                     &PredefinedMenuItem::select_all(app_handle, None)?,
                     &PredefinedMenuItem::separator(app_handle)?,
                     &fill_column_sequence_item,
+                    &format_code_block_item,
                 ],
             )?,
             &Submenu::with_items(
@@ -933,6 +955,7 @@ mod tests {
             save: true,
             save_as: true,
             fill_column_sequence: false,
+            format_code_block: false,
             view_mode: EditorViewMode {
                 preview_available: false,
                 wysiwyg_available: false,
@@ -963,7 +986,12 @@ mod tests {
         let clicked = revision.clone();
         sender
             .send(Box::new(move || {
-                for command in ["save", "save-as", "fill-column-sequence"] {
+                for command in [
+                    "save",
+                    "save-as",
+                    "fill-column-sequence",
+                    "format-code-block",
+                ] {
                     assert_eq!(clicked.command(command).unwrap().revision, 1);
                 }
             }))
@@ -999,10 +1027,12 @@ mod tests {
             applied.lock().unwrap().push(projection);
             Ok(())
         };
-        apply_editor_menu_projection(&revision, 0, projection(2), record).unwrap();
+        let mut current = projection(2);
+        current.format_code_block = true;
+        apply_editor_menu_projection(&revision, 0, current, record).unwrap();
         apply_editor_menu_projection(&revision, 0, projection(1), record).unwrap();
         assert_eq!(revision.command("save").unwrap().revision, 2);
-        assert_eq!(applied.lock().unwrap().len(), 1);
+        assert_eq!(*applied.lock().unwrap(), [current]);
 
         apply_editor_menu_projection(&revision, 0, projection(3), |_| {
             Err("menu item is unavailable".to_owned())
@@ -1137,7 +1167,7 @@ mod tests {
             assert!(ids.insert(id), "duplicate menu id {id:?}");
             assert!(commands.insert(command), "duplicate command {command:?}");
         }
-        assert_eq!(EDITOR_MENU_COMMANDS.len(), 6);
+        assert_eq!(EDITOR_MENU_COMMANDS.len(), 7);
         for id in [APP_PREVIEW_MENU_ID, APP_WYSIWYG_MENU_ID] {
             assert!(!id.starts_with(APP_SYNTAX_MENU_PREFIX));
             assert!(!matches!(
@@ -1156,6 +1186,10 @@ mod tests {
             Some(APP_FILL_COLUMN_SEQUENCE_MENU_ID)
         );
         assert_eq!(command_of("preview"), Some(APP_PREVIEW_MENU_ID));
+        assert_eq!(
+            command_of("format-code-block"),
+            Some(APP_FORMAT_CODE_BLOCK_MENU_ID)
+        );
         assert_eq!(command_of("wysiwyg"), Some(APP_WYSIWYG_MENU_ID));
     }
 

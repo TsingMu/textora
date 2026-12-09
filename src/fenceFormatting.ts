@@ -297,7 +297,7 @@ export async function executeFenceFormat(
   };
 }
 
-/** 通用格式化的全部失败原因；`unavailable` 仅由 Editor 句柄在非 Markdown 或无视图时返回。 */
+/** 通用格式化的失败原因。 */
 export type FenceFormatFailure =
   | { kind: "no-context" }
   | { kind: "unsupported-language"; language: string }

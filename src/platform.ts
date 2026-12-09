@@ -42,7 +42,7 @@ export const EDITOR_MENU_COMMAND_EVENT = "textora-editor-menu-command";
 
 /** 原生菜单发出的固定命令及其菜单上下文版本；Rust 不附带文档、路径或模式载荷。 */
 export type EditorMenuCommand = {
-  command: "open" | "save" | "save-as" | "preview" | "wysiwyg" | "fill-column-sequence";
+  command: "open" | "save" | "save-as" | "preview" | "wysiwyg" | "fill-column-sequence" | "format-code-block";
   revision: number;
 };
 
@@ -60,6 +60,7 @@ export function syncEditorMenu(
   saveAvailable: boolean,
   saveAsAvailable: boolean,
   fillColumnSequenceAvailable: boolean,
+  formatCodeBlockAvailable: boolean,
   viewMode: EditorViewMode,
 ): Promise<void> {
   return invoke<void>("sync_editor_menu", {
@@ -68,6 +69,7 @@ export function syncEditorMenu(
     saveAvailable,
     saveAsAvailable,
     fillColumnSequenceAvailable,
+    formatCodeBlockAvailable,
     viewMode,
   });
 }
