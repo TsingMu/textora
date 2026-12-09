@@ -139,25 +139,28 @@ fn resolve_new_target(path: &Path) -> Result<(PathBuf, PathBuf), DocumentError> 
     Ok((resolved_parent, resolved_target))
 }
 
-/// 写入前确认磁盘目标仍与打开时指纹一致。
+/// 写入前确认磁盘目标仍是与打开时指纹一致的普通文件。
 ///
-/// - 文件缺失或大小变化视为冲突。
-/// - 大小相同时按 SHA-256 核对；内容完全一致（即使文件身份被原子替换）不视为冲突。
+/// - 文件缺失、被换成 FIFO 等非普通文件或大小变化视为冲突；非普通文件不等待对端。
+/// - 类型、长度与内容都按同一个已打开句柄检查；大小相同时按 SHA-256 核对，内容完全一致
+///   （即使文件身份被原子替换）不视为冲突。
 fn verify_no_conflict(path: &Path, original: &FileFingerprint) -> Result<(), DocumentError> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    let mut file = match open_regular_file(path) {
+        Ok(file) => file,
+        // 不经 `From` 笼统归为 I/O 失败：空文件的长度与 FIFO 相同，只比长度会把 FIFO 当作
+        // 未变化的目标。这里按冲突拒绝，上层重新预览时立即报错。
+        Err(TargetOpenError::NotRegularFile) => return Err(DocumentError::SaveConflict),
+        Err(TargetOpenError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(DocumentError::SaveConflict);
         }
-        Err(err) => return Err(DocumentError::Io(err)),
+        Err(TargetOpenError::Io(err)) => return Err(DocumentError::Io(err)),
     };
-
-    if metadata.len() != original.size_bytes {
+    let len = file.metadata()?.len();
+    if len != original.size_bytes {
         return Err(DocumentError::SaveConflict);
     }
 
-    let mut file = File::open(path)?;
-    let bytes = match read_bounded(&mut file, metadata.len(), MAX_FILE_SIZE_BYTES) {
+    let bytes = match read_bounded(&mut file, len, MAX_FILE_SIZE_BYTES) {
         Ok(bytes) => bytes,
         // 读取期间文件被放大到超限，等价于不再是原文件，按冲突处理。
         Err(DocumentError::SizeLimitExceeded { .. }) => return Err(DocumentError::SaveConflict),
@@ -168,6 +171,84 @@ fn verify_no_conflict(path: &Path, original: &FileFingerprint) -> Result<(), Doc
         return Err(DocumentError::SaveConflict);
     }
     Ok(())
+}
+
+/// 打开保存目标的只读句柄失败的原因。非普通文件单独可辨：目标预览按 I/O 失败处理，
+/// 写入前的冲突复核视为冲突；两者都不等待命名管道的对端。
+pub(crate) enum TargetOpenError {
+    /// 已打开的句柄不是普通文件（FIFO、目录、socket 等）。
+    NotRegularFile,
+    /// 打开路径或查询已打开句柄时的系统错误，含路径不存在。
+    Io(std::io::Error),
+}
+
+impl From<TargetOpenError> for DocumentError {
+    fn from(err: TargetOpenError) -> Self {
+        match err {
+            TargetOpenError::NotRegularFile => {
+                DocumentError::Io(std::io::Error::other("save target is not a regular file"))
+            }
+            TargetOpenError::Io(err) => DocumentError::Io(err),
+        }
+    }
+}
+
+/// 以不会被命名管道阻塞的方式打开只读句柄，并确认**已打开的句柄**指向普通文件。
+///
+/// `O_NONBLOCK` 使打开 FIFO 立即返回，而不是等待写端出现。先打开再按句柄检查类型：路径在
+/// 检查前后被换成 FIFO 时，被检查的正是那个 FIFO，同样被拒绝。符号链接继续跟随，指向
+/// 普通文件的链接与普通文件一致。
+#[cfg(unix)]
+pub(crate) fn open_regular_file(path: &Path) -> Result<File, TargetOpenError> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(TargetOpenError::Io)?;
+    if !file
+        .metadata()
+        .map_err(TargetOpenError::Io)?
+        .file_type()
+        .is_file()
+    {
+        return Err(TargetOpenError::NotRegularFile);
+    }
+    restore_blocking_reads(&file);
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_regular_file(path: &Path) -> Result<File, TargetOpenError> {
+    let file = File::open(path).map_err(TargetOpenError::Io)?;
+    if !file
+        .metadata()
+        .map_err(TargetOpenError::Io)?
+        .file_type()
+        .is_file()
+    {
+        return Err(TargetOpenError::NotRegularFile);
+    }
+    Ok(file)
+}
+
+/// 恢复句柄的阻塞读语义：部分文件系统对以 `O_NONBLOCK` 打开的普通文件读取会返回 `EAGAIN`。
+/// 清除失败时保持现状，读取行为不劣于不带该标志的打开。
+#[cfg(unix)]
+fn restore_blocking_reads(file: &File) {
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: `file` 存活期间 fd 有效；`F_GETFL`/`F_SETFL` 只读写该 fd 的状态标志，
+    // 没有其他前置条件。
+    unsafe {
+        let fd = file.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags != -1 {
+            libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
 }
 
 /// 重新检查目标当前是否只读，并捕获其权限以便应用到临时文件。
@@ -961,5 +1042,124 @@ mod tests {
         let mode = std::fs::metadata(&source).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o444);
         std::fs::set_permissions(&source, PermissionsExt::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` 以 NUL 结尾且在调用期间有效；`mkfifo` 没有其他前置条件。
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+
+    /// 在子线程执行并以超时判定是否阻塞：返回 `None` 表示 5 秒内没有结束。
+    fn completes_promptly<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(work());
+        });
+        recv.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    /// 以空文件为基线的保存请求。空文件的长度与 FIFO 相同，冲突复核必须靠句柄类型识别。
+    #[cfg(unix)]
+    fn empty_target_requests() -> Vec<(&'static str, SaveRequest)> {
+        let fingerprint = FileFingerprint::of(b"");
+        [
+            (
+                "in place",
+                SaveTarget::InPlace {
+                    source_read_only: false,
+                    expected: fingerprint.clone(),
+                },
+            ),
+            (
+                "existing",
+                SaveTarget::ExistingTarget {
+                    observed: fingerprint,
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(label, target)| {
+            (
+                label,
+                SaveRequest {
+                    content: "draft".to_owned(),
+                    encoding: TextEncoding::Utf8 { bom: false },
+                    line_ending: LineEnding::Lf,
+                    target,
+                },
+            )
+        })
+        .collect()
+    }
+
+    #[cfg(unix)]
+    fn assert_fifo_swap_refused_promptly(
+        result: Option<Result<SaveOutcome, DocumentError>>,
+        path: &Path,
+        dir: &TestDir,
+        label: &str,
+    ) {
+        use std::os::unix::fs::FileTypeExt;
+
+        match result {
+            Some(Err(DocumentError::SaveConflict)) => {}
+            Some(other) => panic!("{label}: expected a save conflict, got {other:?}"),
+            None => panic!("{label}: a FIFO target blocked the save instead of failing promptly"),
+        }
+        assert!(
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "{label}: the FIFO must be left in place"
+        );
+        assert_no_temp_residue(dir.path());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_target_swapped_to_a_fifo_before_the_write_is_a_prompt_conflict() {
+        for (label, request) in empty_target_requests() {
+            let dir = TestDir::new();
+            let path = dir.join("empty.md");
+            std::fs::write(&path, b"").unwrap();
+
+            // 预览之后、首次写入之前，空目标被换成没有写端的 FIFO。
+            std::fs::remove_file(&path).unwrap();
+            make_fifo(&path);
+            let saved_to = path.clone();
+            let result = completes_promptly(move || save_document(&saved_to, request));
+
+            assert_fifo_swap_refused_promptly(result, &path, &dir, label);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_target_swapped_to_a_fifo_before_the_final_recheck_is_a_prompt_conflict() {
+        for (label, request) in empty_target_requests() {
+            let dir = TestDir::new();
+            let path = dir.join("empty.md");
+            std::fs::write(&path, b"").unwrap();
+            let saved_to = path.clone();
+            let swapped = path.clone();
+
+            // 首次校验通过、临时文件写完之后，最终冲突复核之前，空目标被换成没有写端的 FIFO。
+            let result = completes_promptly(move || {
+                save_document_with_before_replace(&saved_to, request, || {
+                    std::fs::remove_file(&swapped).unwrap();
+                    make_fifo(&swapped);
+                })
+            });
+
+            assert_fifo_swap_refused_promptly(result, &path, &dir, label);
+        }
     }
 }

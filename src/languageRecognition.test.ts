@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  completedSaveFileName,
   detectLanguage,
   effectiveDocumentLanguage,
   isLanguageMode,
@@ -215,5 +216,53 @@ describe("suggestedSaveFileName", () => {
     expect(suggestedSaveFileName("Draft v2", "markdown")).toBe(
       "Draft v2.md",
     );
+  });
+});
+
+describe("completedSaveFileName", () => {
+  const modesWithSuffix = LANGUAGE_MODES.filter(
+    (mode) => mode !== "plain-text",
+  );
+
+  it("为全部非普通文本模式的无扩展名文件名补上同一首选后缀", () => {
+    for (const mode of modesWithSuffix) {
+      expect(completedSaveFileName("notes", mode)).toBe(
+        suggestedSaveFileName("notes", mode),
+      );
+    }
+    expect(completedSaveFileName("notes", "markdown")).toBe("notes.md");
+    expect(completedSaveFileName("notes", "java")).toBe("notes.java");
+    expect(completedSaveFileName("notes", "plain-text")).toBe("notes");
+  });
+
+  it("已有扩展名保留原样，大小写与能否识别为语言均不影响", () => {
+    for (const mode of modesWithSuffix) {
+      expect(completedSaveFileName("notes.md", mode)).toBe("notes.md");
+      expect(completedSaveFileName("notes.CUSTOM", mode)).toBe("notes.CUSTOM");
+      expect(completedSaveFileName("Notes.MD", mode)).toBe("Notes.MD");
+      expect(completedSaveFileName("package.json", mode)).toBe("package.json");
+      expect(completedSaveFileName("archive.tar.gz", mode)).toBe(
+        "archive.tar.gz",
+      );
+    }
+    expect(completedSaveFileName("notes.md", "plain-text")).toBe("notes.md");
+  });
+
+  it("前导点不算扩展名，末尾的点用作补全分隔符", () => {
+    expect(completedSaveFileName(".env", "markdown")).toBe(".env.md");
+    expect(completedSaveFileName(".env", "java")).toBe(".env.java");
+    expect(completedSaveFileName("notes.", "markdown")).toBe("notes.md");
+    expect(completedSaveFileName("notes.", "sql")).toBe("notes.sql");
+    // 只看最后一个点：其后有字符即视为已有扩展名，包括前导点文件与连续点。
+    expect(completedSaveFileName(".env.local", "markdown")).toBe(".env.local");
+    expect(completedSaveFileName("a..b", "markdown")).toBe("a..b");
+  });
+
+  it("补全结果保持稳定且保留完整文件名主体", () => {
+    const completed = completedSaveFileName("Untitled 2", "yaml");
+    expect(completed).toBe("Untitled 2.yaml");
+    for (const mode of modesWithSuffix) {
+      expect(completedSaveFileName(completed, mode)).toBe(completed);
+    }
   });
 });

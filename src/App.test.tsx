@@ -2179,6 +2179,7 @@ describe("App save entry", () => {
       headers: {
         "textora-directory-id": "grant-default",
         "textora-file-name": "copy.txt",
+        "textora-target-decision": "create",
         "textora-encoding": "utf8",
         "textora-line-ending": "crlf",
         "textora-document-id": "doc-1",
@@ -5978,6 +5979,102 @@ describe("App window close protection", () => {
     expect(tauriWindowMock.allowedCloseCount).toBe(0);
   });
 
+  it("completes the extension of an Untitled first save requested from the close prompt", async () => {
+    invokeMock.mockImplementation(
+      async (
+        cmd: string,
+        args?: unknown,
+        options?: { headers: Record<string, string> },
+      ) => {
+        if (cmd === "health_check") {
+          return { service: "document-core", version: "0.1.0" };
+        }
+        if (cmd === "prepare_save_as") {
+          return { fileName: "Untitled", directory: null };
+        }
+        if (cmd === "pick_save_directory") {
+          return { id: "grant-close", displayName: "tmp" };
+        }
+        if (cmd === "preview_save_target") {
+          expect(args).toMatchObject({
+            directoryId: "grant-close",
+            fileName: "draft.java",
+          });
+          return { exists: false, isCurrentPath: false, occupiedTabId: null };
+        }
+        if (cmd === "save_document_as_at") {
+          const fileName = decodeURIComponent(
+            options?.headers["textora-file-name"] ?? "",
+          );
+          return {
+            id: "doc-first-save",
+            path: `/tmp/${fileName}`,
+            displayName: fileName,
+            byteCount: 5,
+            encoding: { utf8: { bom: false } },
+            lineEnding: "lf",
+            fingerprint: { sizeBytes: 5, sha256: "saved" },
+            readOnly: false,
+          };
+        }
+        throw new Error(`unexpected invoke ${cmd}`);
+      },
+    );
+    await renderAndEdit(false);
+    await vi.waitFor(() => {
+      expect(tauriEventMock.syntaxModeHandler).toBeTypeOf("function");
+    });
+    await act(async () => {
+      tauriEventMock.syntaxModeHandler?.({ mode: "java" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await emitWindowClose();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".confirm-save")?.click();
+    });
+    const input = await vi.waitFor(() => {
+      const el = container.querySelector<HTMLInputElement>(
+        '.save-as-dialog input[type="text"]',
+      );
+      expect(el?.disabled ?? true).toBe(false);
+      return el;
+    });
+    expect(input?.value).toBe("Untitled.java");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        input,
+        "draft",
+      );
+      input?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>(".save-as-dialog .save-as-location-button")
+        ?.click();
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>(".save-as-dialog .confirm-save")
+        ?.click();
+    });
+
+    const saveCall = invokeMock.mock.calls.find(
+      (call) => call[0] === "save_document_as_at",
+    );
+    expect(saveCall?.[2]).toMatchObject({
+      headers: { "textora-file-name": "draft.java" },
+    });
+    expect(container.querySelector(".document-tab.is-active")?.textContent).toContain(
+      "draft.java",
+    );
+    expect(tauriWindowMock.hide).toHaveBeenCalledOnce();
+    expect(tauriWindowMock.close).not.toHaveBeenCalled();
+    expect(tauriWindowMock.allowedCloseCount).toBe(0);
+  });
+
   it("cancels the close intent when the format chooser is cancelled", async () => {
     await renderAndEdit(false);
     await emitWindowClose();
@@ -9617,7 +9714,7 @@ describe("App syntax mode menu", () => {
   });
 });
 
-describe("App first-save suggested file name", () => {
+describe("App first-save file name", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
 
@@ -9696,6 +9793,133 @@ describe("App first-save suggested file name", () => {
         .querySelector<HTMLButtonElement>(`.save-as-dialog ${selector}`)
         ?.click();
     });
+  }
+
+  function backendCalls(command: string): unknown[][] {
+    return invokeMock.mock.calls.filter((call) => call[0] === command);
+  }
+
+  function writtenSaveHeaders(): Record<string, string> {
+    const call = backendCalls("save_document_as_at")[0];
+    return (call?.[2] as { headers: Record<string, string> }).headers;
+  }
+
+  /** 每次目标预览使用的目录授权与最终文件名。 */
+  function previewedTargets(): unknown[] {
+    return backendCalls("preview_save_target").map((call) => {
+      const { directoryId, fileName } = call[1] as {
+        directoryId: string;
+        fileName: string;
+      };
+      return { directoryId, fileName };
+    });
+  }
+
+  /** 在活动编辑器输入内容，形成未保存编辑。 */
+  async function editDraft(content: string) {
+    const editable = container.querySelector<HTMLElement>(".cm-content");
+    await act(async () => {
+      if (editable !== null) {
+        editable.textContent = content;
+        editable.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            inputType: "insertText",
+            data: content,
+          }),
+        );
+      }
+      await Promise.resolve();
+    });
+  }
+
+  /**
+   * 首次保存补全用例的后端：prepare 默认发放 tmp 目录授权，选择目录返回 documents 授权；
+   * 目标预览按目录授权与最终文件名决定，写入按提交的文件名 header 生成描述符。
+   */
+  function mockFirstSaveBackend(config: {
+    prepare?: (documentId: string | null) => unknown;
+    preview?: (target: { directoryId: string; fileName: string }) => unknown;
+    save?: (fileName: string) => unknown;
+    /** 首次写入以此错误拒绝，模拟目标在预览后出现或变化；之后的写入成功。 */
+    rejectFirstSave?: unknown;
+    openedDocument?: unknown;
+  } = {}) {
+    let firstSave = true;
+    invokeMock.mockImplementation(
+      async (
+        cmd: string,
+        args?: unknown,
+        options?: { headers: Record<string, string> },
+      ) => {
+        if (cmd === "health_check") {
+          return { service: "document-core", version: "0.1.0" };
+        }
+        if (cmd === "select_and_open_document") {
+          return config.openedDocument;
+        }
+        if (cmd === "read_document_content") {
+          return new TextEncoder().encode("Hello").buffer;
+        }
+        if (cmd === "prepare_save_as") {
+          return (
+            config.prepare?.((args as { documentId: string | null }).documentId) ?? {
+              fileName: "Untitled",
+              directory: { id: "grant-default", displayName: "tmp" },
+            }
+          );
+        }
+        if (cmd === "pick_save_directory") {
+          return { id: "grant-other", displayName: "documents" };
+        }
+        if (cmd === "preview_save_target") {
+          const { directoryId, fileName } = args as {
+            directoryId: string;
+            fileName: string;
+          };
+          return (
+            config.preview?.({ directoryId, fileName }) ?? {
+              exists: false,
+              isCurrentPath: false,
+              occupiedTabId: null,
+            }
+          );
+        }
+        if (cmd === "save_document_as_at") {
+          const fileName = decodeURIComponent(
+            options?.headers["textora-file-name"] ?? "",
+          );
+          if (config.save !== undefined) {
+            return config.save(fileName);
+          }
+          if (config.rejectFirstSave !== undefined && firstSave) {
+            firstSave = false;
+            throw config.rejectFirstSave;
+          }
+          return {
+            id: "doc-saved",
+            path: `/tmp/${fileName}`,
+            displayName: fileName,
+            byteCount: 5,
+            encoding: { utf8: { bom: false } },
+            lineEnding: "lf",
+            fingerprint: { sizeBytes: 5, sha256: "saved" },
+            readOnly: false,
+          };
+        }
+        throw new Error(`unexpected invoke ${cmd}`);
+      },
+    );
+  }
+
+  /** 各次写入提交的覆盖决定。 */
+  function saveDecisions(): string[] {
+    return backendCalls("save_document_as_at").map(
+      (call) =>
+        (call[2] as { headers: Record<string, string> }).headers[
+          "textora-target-decision"
+        ],
+    );
   }
 
   it("prefills the suggested file name from the temporary syntax mode", async () => {
@@ -9795,33 +10019,12 @@ describe("App first-save suggested file name", () => {
     await clickPanelButton(".confirm-cancel");
   });
 
-  it("saves the user-edited name, re-detects the language and clears the temporary mode", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "health_check") {
-        return { service: "document-core", version: "0.1.0" };
-      }
-      if (cmd === "prepare_save_as") {
-        return {
-          fileName: "notes",
-          directory: { id: "grant-default", displayName: "tmp" },
-        };
-      }
-      if (cmd === "preview_save_target") {
-        return { exists: false, isCurrentPath: false, occupiedTabId: null };
-      }
-      if (cmd === "save_document_as_at") {
-        return {
-          id: "untitled-1",
-          path: "/tmp/notes",
-          displayName: "notes",
-          byteCount: 0,
-          encoding: { utf8: { bom: false } },
-          lineEnding: "lf",
-          fingerprint: { sizeBytes: 0, sha256: "new" },
-          readOnly: false,
-        };
-      }
-      throw new Error(`unexpected invoke ${cmd}`);
+  it("completes an extension-less edited name and re-detects the language from the saved path", async () => {
+    mockFirstSaveBackend({
+      prepare: (documentId) => ({
+        fileName: documentId === null ? "Untitled" : "notes.java",
+        directory: { id: "grant-default", displayName: "tmp" },
+      }),
     });
 
     await act(async () => {
@@ -9830,27 +10033,27 @@ describe("App first-save suggested file name", () => {
     await emitSyntaxMode("java");
 
     const input = await openFirstSavePanel();
+    expect(input?.value).toBe("Untitled.java");
     await setPanelFileName(input, "notes");
     await clickPanelButton(".confirm-save");
 
+    // 目标预览与写入使用同一个补全后的名称。
     await vi.waitFor(() => {
-      expect(
-        container.querySelector(".document-tab.is-active")?.textContent,
-      ).toContain("notes");
+      expect(container.querySelector(".document-tab.is-active")?.textContent).toContain(
+        "notes.java",
+      );
     });
-    // 无后缀保存成功：语言按实际路径退化为 Plain Text，菜单禁用。
-    expect(statusLanguage()).toBe("Plain Text");
+    expect(previewedTargets()).toEqual([
+      { directoryId: "grant-default", fileName: "notes.java" },
+    ]);
+    expect(writtenSaveHeaders()["textora-file-name"]).toBe("notes.java");
+    // 保存后语言按实际路径（.java）识别，临时模式清除，菜单禁用。
+    expect(statusLanguage()).toBe("Java");
     await vi.waitFor(() => {
       expect(lastSyntaxMenuCall()).toEqual([
         "update_syntax_menu",
         { available: false, checkedMode: null },
       ]);
-    });
-    const saveCall = invokeMock.mock.calls.find(
-      (call) => call[0] === "save_document_as_at",
-    );
-    expect(saveCall?.[2]).toMatchObject({
-      headers: { "textora-file-name": "notes" },
     });
 
     // 保存成功后 Save As 的初始名来自实际文件，不再使用临时建议。
@@ -9864,8 +10067,100 @@ describe("App first-save suggested file name", () => {
       expect(input?.disabled ?? true).toBe(false);
       return input;
     });
-    expect(saveAsInput?.value).toBe("notes");
+    expect(saveAsInput?.value).toBe("notes.java");
     await clickPanelButton(".confirm-cancel");
+  });
+
+  it("keeps an explicitly typed extension and re-detects the language from the saved name", async () => {
+    mockFirstSaveBackend();
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes.md");
+    await clickPanelButton(".confirm-save");
+
+    await vi.waitFor(() => {
+      expect(writtenSaveHeaders()["textora-file-name"]).toBe("notes.md");
+    });
+    expect(previewedTargets()).toEqual([
+      { directoryId: "grant-default", fileName: "notes.md" },
+    ]);
+    // 语言按实际保存的 .md 识别，而不是沿用临时 Java。
+    await vi.waitFor(() => {
+      expect(statusLanguage()).toBe("Markdown");
+    });
+  });
+
+  it("saves the typed name as is under Plain Text", async () => {
+    mockFirstSaveBackend();
+
+    await act(async () => {
+      root.render(<App />);
+    });
+
+    const input = await openFirstSavePanel();
+    expect(input?.value).toBe("Untitled");
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+
+    await vi.waitFor(() => {
+      expect(writtenSaveHeaders()["textora-file-name"]).toBe("notes");
+    });
+    expect(previewedTargets()).toEqual([
+      { directoryId: "grant-default", fileName: "notes" },
+    ]);
+    expect(statusLanguage()).toBe("Plain Text");
+  });
+
+  it("does not complete extensions for a saved document's Save As", async () => {
+    mockFirstSaveBackend({
+      prepare: () => ({
+        fileName: "notes.java",
+        directory: { id: "grant-default", displayName: "tmp" },
+      }),
+      openedDocument: {
+        id: "doc-saved-java",
+        path: "/tmp/notes.java",
+        displayName: "notes.java",
+        byteCount: 5,
+        encoding: { utf8: { bom: false } },
+        lineEnding: "lf",
+        fingerprint: { sizeBytes: 5, sha256: "old" },
+        readOnly: false,
+      },
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await act(async () => {
+      dispatchOpenMenu();
+    });
+    await act(async () => {
+      dispatchSaveAsMenu();
+    });
+    const input = await vi.waitFor(() => {
+      const el = container.querySelector<HTMLInputElement>(
+        '.save-as-dialog input[type="text"]',
+      );
+      expect(el?.disabled ?? true).toBe(false);
+      return el;
+    });
+    expect(input?.value).toBe("notes.java");
+
+    await setPanelFileName(input, "archive");
+    await clickPanelButton(".confirm-save");
+
+    await vi.waitFor(() => {
+      expect(writtenSaveHeaders()["textora-file-name"]).toBe("archive");
+    });
+    expect(previewedTargets()).toEqual([
+      { directoryId: "grant-default", fileName: "archive" },
+    ]);
   });
 
   it("keeps the temporary mode when the save-as panel is cancelled", async () => {
@@ -10031,5 +10326,472 @@ describe("App first-save suggested file name", () => {
         { available: false, checkedMode: null },
       ]);
     });
+  });
+
+  it("asks before replacing an existing completed target and then writes the previewed name", async () => {
+    mockFirstSaveBackend({
+      preview: () => ({ exists: true, isCurrentPath: false, occupiedTabId: null }),
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+
+    // 覆盖提示显示补全后的完整目标，确认前不发起写入，临时模式保留。
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-replace-warning")).not.toBeNull();
+    });
+    const warning =
+      container.querySelector(".save-as-replace-warning")?.textContent ?? "";
+    expect(warning).toContain('"notes.java"');
+    expect(warning).toContain('"tmp"');
+    expect(input?.value).toBe("notes.java");
+    expect(backendCalls("save_document_as_at")).toHaveLength(0);
+    expect(statusLanguage()).toBe("Java");
+
+    await clickPanelButton(".confirm-replace");
+    await vi.waitFor(() => {
+      expect(writtenSaveHeaders()["textora-file-name"]).toBe("notes.java");
+    });
+    expect(saveDecisions()).toEqual(["replace"]);
+    expect(previewedTargets()).toEqual([
+      { directoryId: "grant-default", fileName: "notes.java" },
+    ]);
+  });
+
+  it("asks before overwriting a target that appeared after the preview", async () => {
+    let previews = 0;
+    mockFirstSaveBackend({
+      preview: () => ({
+        exists: previews++ > 0,
+        isCurrentPath: false,
+        occupiedTabId: null,
+      }),
+      rejectFirstSave: { code: "save-conflict", message: "target appeared" },
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await editDraft("Draft");
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+
+    // 预览时不存在，写入时目标已出现：后端拒绝后按同一补全名称重新预览并等待 Replace。
+    const warning = await vi.waitFor(() => {
+      const element = container.querySelector(".save-as-replace-warning");
+      expect(element).not.toBeNull();
+      return element?.textContent ?? "";
+    });
+    expect(warning).toContain('"notes.java"');
+    expect(warning).toContain('"tmp"');
+    // 用户此前没有确认过替换：只提示覆盖，不附带「检查后变化」的说明。
+    expect(container.querySelector(".save-as-validation")).toBeNull();
+    expect(input?.value).toBe("notes.java");
+    expect(previewedTargets()).toEqual([
+      { directoryId: "grant-default", fileName: "notes.java" },
+      { directoryId: "grant-default", fileName: "notes.java" },
+    ]);
+    // 第一次写入只声明创建，没有伪装成已确认的替换；重新预览后没有自动重试。
+    expect(saveDecisions()).toEqual(["create"]);
+    // 草稿、未保存状态与临时模式都保留。
+    expect(container.querySelector(".cm-content")?.textContent).toContain("Draft");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    expect(statusLanguage()).toBe("Java");
+
+    await clickPanelButton(".confirm-replace");
+    await vi.waitFor(() => {
+      expect(saveDecisions()).toEqual(["create", "replace"]);
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-dialog")).toBeNull();
+    });
+  });
+
+  it("asks again when the confirmed target changed before it was written", async () => {
+    mockFirstSaveBackend({
+      preview: () => ({ exists: true, isCurrentPath: false, occupiedTabId: null }),
+      rejectFirstSave: { code: "save-conflict", message: "target changed" },
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await editDraft("Draft");
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-replace-warning")).not.toBeNull();
+    });
+    await clickPanelButton(".confirm-replace");
+
+    // 确认所依据的目标已变化：写入被拒，重新预览后再次等待 Replace，不自动重试。
+    await vi.waitFor(() => {
+      expect(previewedTargets()).toHaveLength(2);
+      expect(
+        container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-replace")?.disabled,
+      ).toBe(false);
+    });
+    expect(saveDecisions()).toEqual(["replace"]);
+    expect(container.querySelector(".save-as-replace-warning")?.textContent).toContain(
+      '"notes.java"',
+    );
+    // 重新提示附上说明，避免被误读为已经保存。
+    expect(container.querySelector(".save-as-validation")?.textContent).toContain(
+      "changed on disk after it was checked",
+    );
+    expect(container.querySelector(".cm-content")?.textContent).toContain("Draft");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    expect(statusLanguage()).toBe("Java");
+
+    await clickPanelButton(".confirm-replace");
+    await vi.waitFor(() => {
+      expect(saveDecisions()).toEqual(["replace", "replace"]);
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-dialog")).toBeNull();
+    });
+  });
+
+  it("asks the user to confirm again when the target vanished after a refused write", async () => {
+    mockFirstSaveBackend({
+      rejectFirstSave: { code: "save-conflict", message: "target appeared" },
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await editDraft("Draft");
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+
+    // 重新预览时目标又不存在：不自动重试，交还用户确认。
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-validation")?.textContent).toContain(
+        "changed on disk while saving",
+      );
+    });
+    expect(container.querySelector(".save-as-replace-warning")).toBeNull();
+    expect(saveDecisions()).toEqual(["create"]);
+    expect(previewedTargets()).toHaveLength(2);
+    expect(input?.value).toBe("notes.java");
+    expect(container.querySelector(".cm-content")?.textContent).toContain("Draft");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    expect(statusLanguage()).toBe("Java");
+
+    // 用户再次确认后重新预览并写入。
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => {
+      expect(saveDecisions()).toEqual(["create", "create"]);
+    });
+    expect(previewedTargets()).toHaveLength(3);
+  });
+
+  it("leaves Saving when the confirmed target became a named pipe and stays editable", async () => {
+    // 预览之后、确认替换之前目标被换成命名管道：写入按冲突被拒，按同一名称的重新预览同样
+    // 失败。面板必须退出 Saving，用户可以改名、取消并继续编辑。
+    let previews = 0;
+    mockFirstSaveBackend({
+      preview: () => {
+        if (previews++ > 0) {
+          throw { code: "save-failed", message: "not a regular file" };
+        }
+        return { exists: true, isCurrentPath: false, occupiedTabId: null };
+      },
+      rejectFirstSave: { code: "save-conflict", message: "target became a named pipe" },
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await editDraft("Draft");
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-replace-warning")).not.toBeNull();
+    });
+    await clickPanelButton(".confirm-replace");
+
+    // 写入被拒后重新预览失败：只尝试过这一次替换，没有自动重试。
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-validation")?.textContent).toContain(
+        "could not be saved",
+      );
+    });
+    expect(saveDecisions()).toEqual(["replace"]);
+    expect(previewedTargets()).toEqual([
+      { directoryId: "grant-default", fileName: "notes.java" },
+      { directoryId: "grant-default", fileName: "notes.java" },
+    ]);
+    expect(container.querySelector(".save-as-replace-warning")).toBeNull();
+    // 面板已不在 Saving：名称可编辑，Save 与 Cancel 都可用。
+    const recovered = container.querySelector<HTMLInputElement>(
+      '.save-as-dialog input[type="text"]',
+    );
+    expect(recovered?.disabled).toBe(false);
+    expect(recovered?.value).toBe("notes.java");
+    const confirm = container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-save");
+    const cancel = container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-cancel");
+    expect(confirm?.disabled).toBe(false);
+    expect(confirm?.textContent).toBe("Save");
+    expect(cancel?.disabled).toBe(false);
+
+    // 改名清除错误提示；取消后草稿、未保存状态与临时模式保留，可以继续编辑。
+    await setPanelFileName(recovered, "renamed");
+    expect(container.querySelector(".save-as-validation")).toBeNull();
+    await clickPanelButton(".confirm-cancel");
+    expect(container.querySelector(".save-as-dialog")).toBeNull();
+    expect(container.querySelector(".cm-content")?.textContent).toContain("Draft");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    expect(statusLanguage()).toBe("Java");
+    await vi.waitFor(() => {
+      expect(lastSyntaxMenuCall()).toEqual([
+        "update_syntax_menu",
+        { available: true, checkedMode: "java" },
+      ]);
+    });
+
+    await editDraft("Draft and more");
+    expect(container.querySelector(".cm-content")?.textContent).toContain("Draft and more");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    expect(statusLanguage()).toBe("Java");
+  });
+
+  it("does not write when the completed target is already open in another tab", async () => {
+    mockFirstSaveBackend({
+      openedDocument: {
+        id: "doc-open-java",
+        path: "/tmp/notes.java",
+        displayName: "notes.java",
+        byteCount: 5,
+        encoding: { utf8: { bom: false } },
+        lineEnding: "lf",
+        fingerprint: { sizeBytes: 5, sha256: "old" },
+        readOnly: false,
+      },
+      preview: () => ({
+        exists: true,
+        isCurrentPath: false,
+        occupiedTabId: "tab-2",
+      }),
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await act(async () => {
+      dispatchOpenMenu();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".new-tab-button")?.click();
+    });
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-validation")?.textContent).toContain(
+        "already open in another tab",
+      );
+    });
+    expect(container.querySelector(".save-as-replace-warning")).toBeNull();
+    expect(backendCalls("save_document_as_at")).toHaveLength(0);
+    // 已打开判断使用补全后的名称。
+    expect(backendCalls("preview_save_target")[0]?.[1]).toMatchObject({
+      directoryId: "grant-default",
+      fileName: "notes.java",
+      currentTabId: "tab-3",
+      knownDocuments: [{ tabId: "tab-2", path: "/tmp/notes.java" }],
+    });
+    expect(input?.value).toBe("notes.java");
+    expect(statusLanguage()).toBe("Java");
+  });
+
+  it("clears the replace confirmation and re-previews after the file name is edited", async () => {
+    mockFirstSaveBackend({
+      preview: ({ fileName }) => ({
+        exists: fileName === "notes.java",
+        isCurrentPath: false,
+        occupiedTabId: null,
+      }),
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-replace-warning")).not.toBeNull();
+    });
+
+    // 改名后覆盖确认失效，新名称重新补全并预览。
+    await setPanelFileName(input, "other");
+    expect(container.querySelector(".save-as-replace-warning")).toBeNull();
+    await clickPanelButton(".confirm-save");
+
+    await vi.waitFor(() => {
+      expect(writtenSaveHeaders()["textora-file-name"]).toBe("other.java");
+    });
+    expect(previewedTargets()).toEqual([
+      { directoryId: "grant-default", fileName: "notes.java" },
+      { directoryId: "grant-default", fileName: "other.java" },
+    ]);
+  });
+
+  it("clears the replace confirmation and re-previews after the save location changes", async () => {
+    mockFirstSaveBackend({
+      preview: ({ directoryId }) => ({
+        exists: directoryId === "grant-default",
+        isCurrentPath: false,
+        occupiedTabId: null,
+      }),
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-replace-warning")).not.toBeNull();
+    });
+
+    // 换目录后覆盖确认失效；补全后的名称保留，并在新目录重新预览。
+    await clickPanelButton(".save-as-location-button");
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-location")?.textContent).toContain(
+        "documents",
+      );
+    });
+    expect(container.querySelector(".save-as-replace-warning")).toBeNull();
+    expect(input?.value).toBe("notes.java");
+
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => {
+      expect(writtenSaveHeaders()["textora-file-name"]).toBe("notes.java");
+    });
+    expect(previewedTargets()).toEqual([
+      { directoryId: "grant-default", fileName: "notes.java" },
+      { directoryId: "grant-other", fileName: "notes.java" },
+    ]);
+    expect(writtenSaveHeaders()["textora-directory-id"]).toBe("grant-other");
+  });
+
+  it("keeps the draft and the temporary mode when a completed replace prompt is cancelled", async () => {
+    mockFirstSaveBackend({
+      preview: () => ({ exists: true, isCurrentPath: false, occupiedTabId: null }),
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await editDraft("Draft");
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-replace-warning")).not.toBeNull();
+    });
+    await clickPanelButton(".confirm-cancel");
+
+    expect(container.querySelector(".save-as-dialog")).toBeNull();
+    expect(container.querySelector(".cm-content")?.textContent).toContain("Draft");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    expect(statusLanguage()).toBe("Java");
+    await vi.waitFor(() => {
+      expect(lastSyntaxMenuCall()).toEqual([
+        "update_syntax_menu",
+        { available: true, checkedMode: "java" },
+      ]);
+    });
+    expect(backendCalls("save_document_as_at")).toHaveLength(0);
+  });
+
+  it("keeps the draft and the temporary mode when the completed first save fails", async () => {
+    mockFirstSaveBackend({
+      save: () => {
+        throw { code: "save-failed", message: "disk full" };
+      },
+    });
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await editDraft("Draft");
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "notes");
+    await clickPanelButton(".confirm-save");
+
+    await vi.waitFor(() => {
+      expect(container.querySelector(".save-as-validation")).not.toBeNull();
+    });
+    // 失败后面板保留补全后的名称，未保存编辑与临时 Java 模式不变。
+    expect(
+      container.querySelector<HTMLInputElement>('.save-as-dialog input[type="text"]')?.value,
+    ).toBe("notes.java");
+    expect(container.querySelector(".cm-content")?.textContent).toContain("Draft");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    expect(statusLanguage()).toBe("Java");
+    expect(lastSyntaxMenuCall()).toEqual([
+      "update_syntax_menu",
+      { available: false, checkedMode: null },
+    ]);
+  });
+
+  it("rejects invalid file names before completing the extension", async () => {
+    mockFirstSaveBackend();
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await emitSyntaxMode("java");
+
+    const input = await openFirstSavePanel();
+    for (const invalid of ["", "..", "a/b"]) {
+      await setPanelFileName(input, invalid);
+      expect(
+        container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-save")?.disabled,
+      ).toBe(true);
+      expect(container.querySelector(".save-as-validation")?.textContent).toContain(
+        "without path separators",
+      );
+    }
+    expect(backendCalls("preview_save_target")).toHaveLength(0);
+    expect(backendCalls("save_document_as_at")).toHaveLength(0);
+
+    await setPanelFileName(input, "notes");
+    expect(
+      container.querySelector<HTMLButtonElement>(".save-as-dialog .confirm-save")?.disabled,
+    ).toBe(false);
   });
 });

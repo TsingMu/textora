@@ -41,3 +41,7 @@ notify = "8"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL", "NSDictionary", "NSGeometry", "NSObject"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPrintInfo", "NSPrintOperation", "NSView", "NSWindow"] }
+
+[target.'cfg(unix)'.dependencies]
+# 目标预览以 O_NONBLOCK 打开并校验普通文件，避免无写端的 FIFO 阻塞；std 不暴露 fcntl。
+libc = "0.2"

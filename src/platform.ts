@@ -354,6 +354,13 @@ export async function previewSaveTarget(options: {
 }
 
 /**
+ * 写入决定，必须与目标预览的结论一致。后端只按同一授权目录与文件名记录的预览落盘：
+ * `create` 表示预览时目标不存在（或即当前原路径），以原子不覆盖方式创建；`replace` 表示
+ * 用户已确认替换预览时存在的目标。预览之后出现或变化的目标使写入失败而不被覆盖。
+ */
+export type SaveTargetDecision = "create" | "replace";
+
+/**
  * 使用 Rust 发放的目录授权完成另存为。内容继续走 Raw body；Unicode 文件名按 UTF-8
  * percent-encoding 放入 header，前端不能提交路径。
  */
@@ -361,6 +368,7 @@ export async function saveAsAt(options: {
   id: string | null;
   directoryId: string;
   fileName: string;
+  targetDecision: SaveTargetDecision;
   encoding: EncodingChoice;
   lineEnding: LineEndingChoice;
   content: string;
@@ -369,6 +377,7 @@ export async function saveAsAt(options: {
   const headers: Record<string, string> = {
     "textora-directory-id": options.directoryId,
     "textora-file-name": encodeURIComponent(options.fileName),
+    "textora-target-decision": options.targetDecision,
     "textora-encoding": options.encoding,
     "textora-line-ending": options.lineEnding,
   };

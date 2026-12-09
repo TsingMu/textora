@@ -12,6 +12,12 @@
 
 ## 最近完成
 
+### T08：按所选语法模式补全首次保存扩展名
+
+- **状态**：已完成 · 2026-12-09 开始并完成
+- **TASK / RESULT**：[实施与验收计划](T08-first-save-extension/TASK.md) / [验收与复审](T08-first-save-extension/RESULT.md)
+- **结果与验证**：首次保存按所选语法模式补扩展名，目标变化时保留草稿并停止写入。Codex 复跑 790 项前端、193 项 Rust 测试并核对最终 macOS 候选实机证据。
+
 ### T07-06：将列块序列填充迁入 macOS Edit 菜单
 
 - **状态**：已完成 · 2026-12-02 开始并完成
@@ -23,9 +29,3 @@
 - **状态**：已完成 · 2026-12-02 开始并完成
 - **TASK / RESULT**：[实施与验收计划](T07-native-editor-menu/T07-05-mermaid-preview/TASK.md) / [验收与完成确认](T07-native-editor-menu/T07-05-mermaid-preview/RESULT.md)
 - **结果与验证**：View > Preview 按标签切换独立 Mermaid 或 Markdown 预览。Codex 复跑 767 项前端和 183 项 Rust 测试并核对 release 实机证据。
-
-### T07-04：将 Markdown 模式切换迁入 macOS View 菜单
-
-- **状态**：已完成 · 2026-12-02 开始并完成
-- **TASK / RESULT**：[实施与验收计划](T07-native-editor-menu/T07-04-markdown-view/TASK.md) / [验收与完成确认](T07-native-editor-menu/T07-04-markdown-view/RESULT.md)
-- **结果与验证**：Preview 和 WYSIWYG 从 View 菜单切换，勾选随活动标签。Codex 复查 A01～A03，独立复跑 766 项前端与 182 项 Rust 测试，并核对 release 实机证据。

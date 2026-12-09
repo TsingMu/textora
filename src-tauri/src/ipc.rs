@@ -6,7 +6,6 @@
 //! 以稳定代码返回，前端据此映射用户可理解的提示，不展示 Rust 内部调试文本。
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -16,6 +15,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::document::{
     self, DocumentDescriptor, DocumentError, FileFingerprint, LineEnding, TextEncoding,
+    save::open_regular_file,
 };
 use crate::session_restore::{
     ManifestLoadOutcome, ManifestProjectionError, ManifestUpdateOutcome, RestoreManifest,
@@ -498,6 +498,24 @@ struct PendingSaveDirectory {
     /// Grant 发放时绑定的活动文档 id；Untitled 首次保存为 `None`。
     document_id: Option<String>,
     path: PathBuf,
+    /// 最近一次目标预览的最终文件名与观测结论。写入只认与本次文件名一致的预览，
+    /// 同一授权下改名或重新预览都会替换它。
+    previewed: Option<(String, PreviewedTarget)>,
+    /// 最近一次**开始**的预览序号。预览的磁盘观测不在锁内进行，只有序号仍为最新时才能
+    /// 登记或清除结论：较早开始、较晚结束的预览不会盖过较新的结论。
+    preview_sequence: u64,
+}
+
+/// 目标预览时观测到的磁盘状态。写入据此与用户的覆盖决定共同选择 `SaveTarget`，
+/// 不再按写入时的磁盘现状重新观测。
+#[derive(Debug, Clone)]
+enum PreviewedTarget {
+    /// 预览时目标不存在：写入走原子不覆盖的 `NewTarget`。
+    Absent,
+    /// 预览时目标即当前文档原路径：写入走 `InPlace`，沿用打开指纹与源只读校验。
+    CurrentPath,
+    /// 预览时目标已存在：保存预览时的指纹，作为用户覆盖确认所依据的基线。
+    Existing(FileFingerprint),
 }
 
 /// 单个文档的可信状态：候选打开/重载缓冲、已提升的活动可信元数据、待解决冲突、
@@ -1386,6 +1404,8 @@ impl DocumentStore {
             grant_id: id.clone(),
             document_id,
             path,
+            previewed: None,
+            preview_sequence: 0,
         };
         match requested_id.as_deref() {
             Some(requested_id) => {
@@ -1427,6 +1447,52 @@ impl DocumentStore {
             .filter_map(|entry| entry.pending_save_directory.as_ref())
             .find(|pending| pending.grant_id == grant_id)
             .cloned()
+    }
+
+    /// 读取匹配 `grant_id` 的授权（克隆）并登记一次新的目标预览，返回授权与本次预览的序号。
+    /// 授权不存在返回 `None`；序号单调递增，此前的预览从此不能登记结论。
+    fn begin_target_preview(&self, grant_id: &str) -> Option<(PendingSaveDirectory, u64)> {
+        let mut guard = self.inner.lock().expect("document store lock poisoned");
+        let pending = Self::find_save_grant(&mut guard, grant_id)?;
+        pending.preview_sequence = pending.preview_sequence.saturating_add(1);
+        let sequence = pending.preview_sequence;
+        Some((pending.clone(), sequence))
+    }
+
+    /// 预览结束时登记结果：`Some` 记为该授权的当前预览，`None`（预览失败）清除当前预览，
+    /// 不留下可供写入的旧结论。返回 `None` 表示授权已不存在；`Some(false)` 表示此后已有
+    /// 更新的预览开始，本次结果作废且不改动当前结论。
+    fn settle_target_preview(
+        &self,
+        grant_id: &str,
+        sequence: u64,
+        previewed: Option<(String, PreviewedTarget)>,
+    ) -> Option<bool> {
+        let mut guard = self.inner.lock().expect("document store lock poisoned");
+        let pending = Self::find_save_grant(&mut guard, grant_id)?;
+        if pending.preview_sequence != sequence {
+            return Some(false);
+        }
+        pending.previewed = previewed;
+        Some(true)
+    }
+
+    /// 在 Untitled 槽与各文档 entry 中按 `grant_id` 定位授权。
+    fn find_save_grant<'a>(
+        inner: &'a mut DocumentStoreInner,
+        grant_id: &str,
+    ) -> Option<&'a mut PendingSaveDirectory> {
+        inner
+            .untitled_save_directory
+            .as_mut()
+            .filter(|pending| pending.grant_id == grant_id)
+            .or_else(|| {
+                inner
+                    .documents
+                    .values_mut()
+                    .filter_map(|entry| entry.pending_save_directory.as_mut())
+                    .find(|pending| pending.grant_id == grant_id)
+            })
     }
 
     /// 成功落盘后消费授权（单次使用）。按 `grant_id` 在所有 entry 与 Untitled 槽中查找并清除。
@@ -2173,6 +2239,30 @@ const LINE_ENDING_HEADER: &str = "textora-line-ending";
 /// 内嵌另存为契约 header 名：目录授权 id 与文件名（前端只回传 Rust 发放的 grant id）。
 const DIRECTORY_ID_HEADER: &str = "textora-directory-id";
 const FILE_NAME_HEADER: &str = "textora-file-name";
+/// 写入决定 header 名，值：`create` / `replace`，见 [`SaveTargetDecision`]。
+const TARGET_DECISION_HEADER: &str = "textora-target-decision";
+
+fn parse_target_decision_header(
+    headers: &tauri::http::HeaderMap,
+) -> Result<SaveTargetDecision, DocumentCommandError> {
+    let value = headers
+        .get(TARGET_DECISION_HEADER)
+        .and_then(|h| h.to_str().ok())
+        .ok_or_else(|| {
+            DocumentCommandError::new(
+                DocumentErrorCode::SaveFailed,
+                "save request is missing the target decision header",
+            )
+        })?;
+    match value {
+        "create" => Ok(SaveTargetDecision::Create),
+        "replace" => Ok(SaveTargetDecision::Replace),
+        _ => Err(DocumentCommandError::new(
+            DocumentErrorCode::SaveFailed,
+            "unsupported save target decision",
+        )),
+    }
+}
 
 fn parse_encoding_header(
     headers: &tauri::http::HeaderMap,
@@ -2219,52 +2309,79 @@ fn parse_line_ending_header(
     }
 }
 
-/// 对话框返回后**首次观测**目标并据此选择 `SaveTarget`。
-///
-/// - 选择当前原路径（与可信源规范化后相等）→ `InPlace`，沿用打开指纹与源只读校验，不绕过冲突保护。
-/// - 已存在的不同目标 → `ExistingTarget { observed }`，`observed` 为本次首次观测到的指纹。
-/// - 不存在的目标 → `NewTarget`。
-fn choose_save_target(
-    path: &std::path::Path,
-    trusted: Option<&TrustedDocument>,
-) -> Result<crate::document::SaveTarget, DocumentError> {
-    // 当前原路径即使已经缺失，也必须继续按 InPlace 路由，让核心报告冲突；否则先对
-    // 目标 canonicalize 会把缺失原路径误判为可创建的新目标，绕过目标缺失保护。
-    if let Some(trusted) = trusted {
-        if path == trusted.path {
-            return Ok(crate::document::SaveTarget::InPlace {
-                source_read_only: trusted.read_only,
-                expected: trusted.fingerprint.clone(),
-            });
-        }
-    }
-
-    let chosen = match std::fs::canonicalize(path) {
-        Ok(resolved) => resolved,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(crate::document::SaveTarget::NewTarget);
-        }
-        Err(err) => return Err(DocumentError::Io(err)),
-    };
-
-    if let Some(trusted) = trusted {
-        if let Ok(trusted_resolved) = std::fs::canonicalize(&trusted.path) {
-            if chosen == trusted_resolved {
-                return Ok(crate::document::SaveTarget::InPlace {
-                    source_read_only: trusted.read_only,
-                    expected: trusted.fingerprint.clone(),
-                });
-            }
-        }
-    }
-
-    let observed = read_target_fingerprint(&chosen)?;
-    Ok(crate::document::SaveTarget::ExistingTarget { observed })
+/// 写入请求携带的覆盖决定（[`TARGET_DECISION_HEADER`]），与目标预览的结论共同决定
+/// `SaveTarget`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveTargetDecision {
+    /// 用户未确认替换：只能创建预览时不存在的目标，或按当前原路径保存。
+    Create,
+    /// 用户已对预览到的已存在目标确认替换。
+    Replace,
 }
 
-/// 读取并计算目标的当前指纹（对话框返回后的首次观测）。
+/// 按**预览结论**与用户的覆盖决定选择 `SaveTarget`。写入时不再按磁盘现状重新观测目标，
+/// 否则预览之后出现的文件会被当作「已确认替换」的基线而遭静默覆盖。
+///
+/// - 目标即当前文档原路径 → `InPlace`，沿用打开指纹与源只读校验。原路径即使已经缺失也
+///   必须按 `InPlace` 路由，让核心报告冲突；否则会被当作可创建的新目标，绕过目标缺失保护。
+/// - 预览不存在 → `NewTarget`：原子不覆盖提交，预览后出现的目标使保存失败而不被覆盖。
+/// - 预览已存在 → 仅在用户确认替换后为 `ExistingTarget { observed }`，`observed` 是预览时
+///   指纹；目标自预览后变化即失败，须重新预览并再次确认。
+/// - 没有与本次授权目录、文件名一致的预览，或未确认替换 → `SaveConflict`，不写任何字节。
+fn choose_previewed_save_target(
+    path: &std::path::Path,
+    trusted: Option<&TrustedDocument>,
+    previewed: Option<&PreviewedTarget>,
+    decision: SaveTargetDecision,
+) -> Result<crate::document::SaveTarget, DocumentCommandError> {
+    let in_place = |trusted: &TrustedDocument| crate::document::SaveTarget::InPlace {
+        source_read_only: trusted.read_only,
+        expected: trusted.fingerprint.clone(),
+    };
+    let unconfirmed = || {
+        DocumentCommandError::new(
+            DocumentErrorCode::SaveConflict,
+            "save target is not covered by a matching preview and replace confirmation",
+        )
+    };
+    if let Some(trusted) = trusted {
+        if path == trusted.path {
+            return Ok(in_place(trusted));
+        }
+    }
+    match previewed {
+        Some(PreviewedTarget::Absent) => Ok(crate::document::SaveTarget::NewTarget),
+        Some(PreviewedTarget::CurrentPath) => trusted.map(in_place).ok_or_else(unconfirmed),
+        Some(PreviewedTarget::Existing(observed)) => match decision {
+            SaveTargetDecision::Replace => Ok(crate::document::SaveTarget::ExistingTarget {
+                observed: observed.clone(),
+            }),
+            SaveTargetDecision::Create => Err(unconfirmed()),
+        },
+        None => Err(unconfirmed()),
+    }
+}
+
+/// 把预览结论固化为写入时使用的目标状态。已存在且非当前原路径的目标在此读取指纹，
+/// 作为覆盖确认所依据的基线；读取失败（目录、FIFO 等非普通文件、无权限、超限）时预览
+/// 直接失败，不进入覆盖确认。
+fn previewed_target_state(
+    path: &std::path::Path,
+    preview: &TargetPreview,
+) -> Result<PreviewedTarget, DocumentError> {
+    if preview.is_current_path {
+        return Ok(PreviewedTarget::CurrentPath);
+    }
+    if !preview.exists {
+        return Ok(PreviewedTarget::Absent);
+    }
+    read_target_fingerprint(path).map(PreviewedTarget::Existing)
+}
+
+/// 读取并计算目标的当前指纹（对话框返回后的首次观测）。只接受普通文件：指向普通文件的
+/// 符号链接照常跟随，FIFO 等其他类型立即失败而不等待对端。
 fn read_target_fingerprint(path: &std::path::Path) -> Result<FileFingerprint, DocumentError> {
-    let mut file = File::open(path)?;
+    let mut file = open_regular_file(path)?;
     let len = file.metadata()?.len();
     let bytes =
         crate::document::read_bounded(&mut file, len, crate::document::MAX_FILE_SIZE_BYTES)?;
@@ -2439,14 +2556,15 @@ fn preview_target(
     })
 }
 
-/// 解析授权并拼出保存路径：校验文件名 → 复核授权存在与归属 → 解析可信文档 → 拼路径。
-/// 命令体在拿到 `(path, trusted_opt)` 后复用 `choose_save_target`/`save_document`/`build_saved_descriptor`。
+/// 解析授权并拼出保存路径：校验文件名 → 复核授权存在与归属 → 解析可信文档 → 拼路径，
+/// 同时取回与该授权目录、文件名一致的目标预览结论。命令体在拿到结果后复用
+/// `choose_previewed_save_target`/`save_document`/`build_saved_descriptor`。
 fn resolve_save_target(
     store: &DocumentStore,
     document_id: Option<&str>,
     directory_id: &str,
     file_name: &str,
-) -> Result<(PathBuf, Option<TrustedDocument>), DocumentCommandError> {
+) -> Result<(PathBuf, Option<TrustedDocument>, Option<PreviewedTarget>), DocumentCommandError> {
     validate_file_name(file_name)
         .map_err(|code| DocumentCommandError::new(code, "invalid file name"))?;
     let grant = state_grant_or_missing(store, directory_id)?;
@@ -2458,7 +2576,19 @@ fn resolve_save_target(
     }
     let trusted_opt = trusted_for_inline_save_as(store, document_id)?;
     let path = compose_save_path(&grant.path, file_name);
-    Ok((path, trusted_opt))
+    let previewed = grant
+        .previewed
+        .filter(|(previewed_name, _)| previewed_name == file_name)
+        .map(|(_, target)| target);
+    Ok((path, trusted_opt, previewed))
+}
+
+/// 授权缺失的稳定错误。
+fn missing_grant() -> DocumentCommandError {
+    DocumentCommandError::new(
+        DocumentErrorCode::MissingGrant,
+        "save directory grant is unknown or expired",
+    )
 }
 
 /// 读取授权并在缺失时返回稳定错误。
@@ -2466,12 +2596,7 @@ fn state_grant_or_missing(
     store: &DocumentStore,
     grant_id: &str,
 ) -> Result<PendingSaveDirectory, DocumentCommandError> {
-    store.current_save_grant(grant_id).ok_or_else(|| {
-        DocumentCommandError::new(
-            DocumentErrorCode::MissingGrant,
-            "save directory grant is unknown or expired",
-        )
-    })
+    store.current_save_grant(grant_id).ok_or_else(missing_grant)
 }
 
 /// 内嵌另存为面板打开时取得默认目标草稿：文件名 + 可选默认目录授权。已有文档默认文件名
@@ -2544,9 +2669,10 @@ pub async fn pick_save_directory(
 }
 
 /// 预览 `dir/file_name`：是否已存在、是否即当前活动文档原路径。不做写操作。授权不存在或
-/// 不归属当前文档则报错；供前端写盘前决定是否提示"替换已有文件？"。
+/// 不归属当前文档则报错；供前端写盘前决定是否提示"替换已有文件？"。预览结论记录在授权上，
+/// 后续写入只按它与用户的覆盖决定落盘。
 #[tauri::command]
-pub fn preview_save_target(
+pub async fn preview_save_target(
     directory_id: String,
     file_name: String,
     document_id: Option<String>,
@@ -2554,28 +2680,134 @@ pub fn preview_save_target(
     known_documents: Vec<KnownDocumentPath>,
     state: tauri::State<'_, DocumentStore>,
 ) -> Result<TargetPreview, DocumentCommandError> {
-    let grant = state_grant_or_missing(state.inner(), &directory_id)?;
-    if !grant_matches_document(&grant, document_id.as_deref()) {
+    preview_save_target_inner(
+        state.inner(),
+        &directory_id,
+        &file_name,
+        document_id.as_deref(),
+        &current_tab_id,
+        &known_documents,
+    )
+    .await
+}
+
+/// 授权、归属与可信文档先解析成快照；磁盘观测（含读取已存在目标并计算指纹）交给阻塞线程
+/// 池，应用主线程不被慢速或特殊目标拖住。观测期间用户仍可取消面板。
+async fn preview_save_target_inner(
+    store: &DocumentStore,
+    directory_id: &str,
+    file_name: &str,
+    document_id: Option<&str>,
+    current_tab_id: &str,
+    known_documents: &[KnownDocumentPath],
+) -> Result<TargetPreview, DocumentCommandError> {
+    let ticket = open_target_preview(
+        store,
+        directory_id,
+        file_name,
+        document_id,
+        current_tab_id,
+        known_documents,
+    )?;
+    let settle_with = ticket.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || observe_target_preview(&ticket))
+        .await
+        .unwrap_or_else(|_| {
+            Err(DocumentCommandError::new(
+                DocumentErrorCode::SaveFailed,
+                "target preview worker could not complete",
+            ))
+        });
+    settle_target_preview(store, &settle_with, result)
+}
+
+/// 一次目标预览在进入磁盘观测前取得的快照。观测在线程池进行，不持有 store 的锁；结束后
+/// 凭序号把结论记回同一授权。
+#[derive(Debug, Clone)]
+struct TargetPreviewTicket {
+    grant_id: String,
+    sequence: u64,
+    directory: PathBuf,
+    file_name: String,
+    trusted: Option<TrustedDocument>,
+    current_tab_id: String,
+    known_documents: Vec<KnownDocumentPath>,
+}
+
+/// 校验授权归属与可信文档，并登记一次新的预览。此后同一授权上较早开始的预览不能再登记结论。
+fn open_target_preview(
+    store: &DocumentStore,
+    directory_id: &str,
+    file_name: &str,
+    document_id: Option<&str>,
+    current_tab_id: &str,
+    known_documents: &[KnownDocumentPath],
+) -> Result<TargetPreviewTicket, DocumentCommandError> {
+    let (grant, sequence) = store
+        .begin_target_preview(directory_id)
+        .ok_or_else(missing_grant)?;
+    if !grant_matches_document(&grant, document_id) {
         return Err(DocumentCommandError::new(
             DocumentErrorCode::GrantMismatch,
             "save directory grant does not belong to the current document",
         ));
     }
-    let trusted_opt = trusted_for_inline_save_as(state.inner(), document_id.as_deref())?;
-    preview_target(
-        &grant.path,
-        &file_name,
-        trusted_opt.as_ref(),
-        Some(&current_tab_id),
-        &known_documents,
+    let trusted = trusted_for_inline_save_as(store, document_id)?;
+    Ok(TargetPreviewTicket {
+        grant_id: grant.grant_id,
+        sequence,
+        directory: grant.path,
+        file_name: file_name.to_owned(),
+        trusted,
+        current_tab_id: current_tab_id.to_owned(),
+        known_documents: known_documents.to_vec(),
+    })
+}
+
+/// 预览的磁盘观测：存在性、当前原路径、占用标签，以及已存在目标的指纹。
+fn observe_target_preview(
+    ticket: &TargetPreviewTicket,
+) -> Result<(TargetPreview, PreviewedTarget), DocumentCommandError> {
+    let preview = preview_target(
+        &ticket.directory,
+        &ticket.file_name,
+        ticket.trusted.as_ref(),
+        Some(&ticket.current_tab_id),
+        &ticket.known_documents,
     )
-    .map_err(|code| DocumentCommandError::new(code, "invalid save target"))
+    .map_err(|code| DocumentCommandError::new(code, "invalid save target"))?;
+    let observed = previewed_target_state(
+        &compose_save_path(&ticket.directory, &ticket.file_name),
+        &preview,
+    )
+    .map_err(DocumentCommandError::from_save_core)?;
+    Ok((preview, observed))
+}
+
+/// 把观测结果记回授权。观测失败同样登记：清除该授权的当前预览，不留下可供写入的旧结论；
+/// 观测期间授权已被消费或替换时按授权缺失返回。
+fn settle_target_preview(
+    store: &DocumentStore,
+    ticket: &TargetPreviewTicket,
+    result: Result<(TargetPreview, PreviewedTarget), DocumentCommandError>,
+) -> Result<TargetPreview, DocumentCommandError> {
+    let previewed = result
+        .as_ref()
+        .ok()
+        .map(|(_, observed)| (ticket.file_name.clone(), observed.clone()));
+    if store
+        .settle_target_preview(&ticket.grant_id, ticket.sequence, previewed)
+        .is_none()
+    {
+        return Err(missing_grant());
+    }
+    result.map(|(preview, _)| preview)
 }
 
 /// 内嵌另存为保存：文件名经 UTF-8 percent-encoding 后放入 [`FILE_NAME_HEADER`]，目录授权
-/// id 经 [`DIRECTORY_ID_HEADER`]，格式与可选文档 id 经各自 header、内容经 Raw body 传入。
-/// Rust 解析授权并拼路径，复用既有 `choose_save_target`/`save_document`/
-/// `build_saved_descriptor`；成功后消费授权（单次使用）。
+/// id 经 [`DIRECTORY_ID_HEADER`]，覆盖决定经 [`TARGET_DECISION_HEADER`]，格式与可选文档 id
+/// 经各自 header、内容经 Raw body 传入。Rust 解析授权并拼路径，按记录的预览结论与覆盖
+/// 决定选择目标，复用既有 `save_document`/`build_saved_descriptor`；成功后消费授权（单次使用）。
 #[tauri::command]
 pub async fn save_document_as_at(
     request: tauri::ipc::Request<'_>,
@@ -2609,6 +2841,7 @@ pub async fn save_document_as_at(
                 "save request is missing the file name header",
             )
         })?;
+    let decision = parse_target_decision_header(headers)?;
     let encoding = parse_encoding_header(headers)?;
     let line_ending = parse_line_ending_header(headers)?;
     let bytes = match request.body() {
@@ -2632,6 +2865,7 @@ pub async fn save_document_as_at(
         id_opt.as_deref(),
         &directory_id,
         &file_name,
+        decision,
         encoding,
         line_ending,
         content,
@@ -2648,18 +2882,24 @@ async fn save_document_as_at_inner(
     document_id: Option<&str>,
     directory_id: &str,
     file_name: &str,
+    decision: SaveTargetDecision,
     encoding: TextEncoding,
     line_ending: LineEnding,
     content: String,
 ) -> Result<DocumentDescriptor, DocumentCommandError> {
-    let (path, trusted_opt) = resolve_save_target(store, document_id, directory_id, file_name)?;
+    let (path, trusted_opt, previewed) =
+        resolve_save_target(store, document_id, directory_id, file_name)?;
     let path_for_assoc = path.clone();
     let encoding_for_assoc = encoding;
     let line_ending_for_assoc = line_ending;
     let snapshot = content.clone();
     let (in_place, core_result) = tauri::async_runtime::spawn_blocking(move || {
-        let target = choose_save_target(&path, trusted_opt.as_ref())
-            .map_err(DocumentCommandError::from_save_core)?;
+        let target = choose_previewed_save_target(
+            &path,
+            trusted_opt.as_ref(),
+            previewed.as_ref(),
+            decision,
+        )?;
         let in_place = matches!(target, crate::document::SaveTarget::InPlace { .. });
         let result = document::save_document(
             &path,
@@ -3168,6 +3408,43 @@ mod tests {
             byte_count: 3,
             read_only: false,
         }
+    }
+
+    /// 按前端流程预览 Untitled 归属的 `grant_id/file_name`，记录预览结论。
+    fn preview_before_save(
+        store: &DocumentStore,
+        grant_id: &str,
+        file_name: &str,
+    ) -> TargetPreview {
+        tauri::async_runtime::block_on(preview_save_target_inner(
+            store,
+            grant_id,
+            file_name,
+            None,
+            "",
+            &[],
+        ))
+        .unwrap()
+    }
+
+    /// 以 UTF-8/LF 写入内容 `draft` 的内嵌另存为。
+    fn save_previewed(
+        store: &DocumentStore,
+        document_id: Option<&str>,
+        grant_id: &str,
+        file_name: &str,
+        decision: SaveTargetDecision,
+    ) -> Result<DocumentDescriptor, DocumentCommandError> {
+        tauri::async_runtime::block_on(save_document_as_at_inner(
+            store,
+            document_id,
+            grant_id,
+            file_name,
+            decision,
+            TextEncoding::Utf8 { bom: false },
+            LineEnding::Lf,
+            "draft".to_owned(),
+        ))
     }
 
     #[test]
@@ -3873,11 +4150,13 @@ mod tests {
         let grant = store
             .establish_save_grant(None, dir.path().to_path_buf(), "target".to_owned())
             .unwrap();
+        preview_before_save(&store, &grant.id, "saved.txt");
         let descriptor = tauri::async_runtime::block_on(save_document_as_at_inner(
             &store,
             None,
             &grant.id,
             "saved.txt",
+            SaveTargetDecision::Create,
             TextEncoding::Utf8 { bom: false },
             LineEnding::Lf,
             "saved content".to_owned(),
@@ -3902,11 +4181,13 @@ mod tests {
         let grant = store
             .establish_save_grant(None, dir.path().to_path_buf(), "target".to_owned())
             .unwrap();
+        preview_before_save(&store, &grant.id, "saved.txt");
         let error = tauri::async_runtime::block_on(save_document_as_at_inner(
             &store,
             None,
             &grant.id,
             "saved.txt",
+            SaveTargetDecision::Create,
             TextEncoding::Gbk,
             LineEnding::Lf,
             "emoji 😀".to_owned(),
@@ -3966,6 +4247,7 @@ mod tests {
             Some(&id),
             &grant.id,
             "current.txt",
+            SaveTargetDecision::Create,
             TextEncoding::Utf8 { bom: false },
             LineEnding::Lf,
             "my edits".to_owned(),
@@ -4008,6 +4290,7 @@ mod tests {
             Some(&id),
             &grant.id,
             "current.txt",
+            SaveTargetDecision::Create,
             TextEncoding::Utf8 { bom: false },
             LineEnding::Lf,
             "my edits".to_owned(),
@@ -4018,6 +4301,546 @@ mod tests {
         assert!(!path.exists());
         assert!(store.current_save_grant(&grant.id).is_some());
         assert_eq!(store.conflict_for(&id).unwrap().snapshot, b"my edits");
+    }
+
+    #[test]
+    fn target_created_after_preview_is_never_overwritten_without_confirmation() {
+        use crate::document::test_support::TestDir;
+
+        let dir = TestDir::new();
+        let store = DocumentStore::default();
+        let grant = store
+            .establish_save_grant(None, dir.path().to_path_buf(), "target".to_owned())
+            .unwrap();
+        assert!(!preview_before_save(&store, &grant.id, "notes.md").exists);
+
+        // 预览不存在之后、落盘之前，同名文件被其他进程创建：用户只点过 Save。
+        std::fs::write(dir.join("notes.md"), b"external").unwrap();
+        let refused = save_previewed(
+            &store,
+            None,
+            &grant.id,
+            "notes.md",
+            SaveTargetDecision::Create,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, DocumentErrorCode::SaveConflict);
+        assert_eq!(std::fs::read(dir.join("notes.md")).unwrap(), b"external");
+        // 失败不消费授权，目录里只有外部文件，没有残留临时文件。
+        assert!(store.current_save_grant(&grant.id).is_some());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // 重新预览后目标已存在：未确认替换时仍然拒绝。
+        assert!(preview_before_save(&store, &grant.id, "notes.md").exists);
+        assert_eq!(
+            save_previewed(
+                &store,
+                None,
+                &grant.id,
+                "notes.md",
+                SaveTargetDecision::Create
+            )
+            .unwrap_err()
+            .code,
+            DocumentErrorCode::SaveConflict
+        );
+        assert_eq!(std::fs::read(dir.join("notes.md")).unwrap(), b"external");
+
+        // 用户确认替换后，按重新预览到的目标写入。
+        save_previewed(
+            &store,
+            None,
+            &grant.id,
+            "notes.md",
+            SaveTargetDecision::Replace,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(dir.join("notes.md")).unwrap(), b"draft");
+        assert!(store.current_save_grant(&grant.id).is_none());
+    }
+
+    #[test]
+    fn existing_target_changed_after_preview_needs_a_new_confirmation() {
+        use crate::document::test_support::TestDir;
+
+        let dir = TestDir::new();
+        let store = DocumentStore::default();
+        let id = store.create_active(test_trusted("/tmp/active.txt"));
+        let grant = store
+            .establish_save_grant(
+                Some(id.clone()),
+                dir.path().to_path_buf(),
+                "target".to_owned(),
+            )
+            .unwrap();
+        std::fs::write(dir.join("notes.md"), b"first version").unwrap();
+        let first = tauri::async_runtime::block_on(preview_save_target_inner(
+            &store,
+            &grant.id,
+            "notes.md",
+            Some(&id),
+            "",
+            &[],
+        ))
+        .unwrap();
+        assert!(first.exists && !first.is_current_path);
+
+        // 用户确认替换之前，已存在的目标被外部更换：确认所依据的预览已失效。
+        std::fs::write(dir.join("notes.md"), b"second version").unwrap();
+        let refused = save_previewed(
+            &store,
+            Some(&id),
+            &grant.id,
+            "notes.md",
+            SaveTargetDecision::Replace,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, DocumentErrorCode::SaveConflict);
+        assert_eq!(
+            std::fs::read(dir.join("notes.md")).unwrap(),
+            b"second version"
+        );
+        assert!(store.current_save_grant(&grant.id).is_some());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // 按更换后的目标重新预览并再次确认，才允许替换；文档关联跟随新路径。
+        tauri::async_runtime::block_on(preview_save_target_inner(
+            &store,
+            &grant.id,
+            "notes.md",
+            Some(&id),
+            "",
+            &[],
+        ))
+        .unwrap();
+        let descriptor = save_previewed(
+            &store,
+            Some(&id),
+            &grant.id,
+            "notes.md",
+            SaveTargetDecision::Replace,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(dir.join("notes.md")).unwrap(), b"draft");
+        assert_eq!(descriptor.id, id);
+        assert!(store.current_save_grant(&grant.id).is_none());
+    }
+
+    #[test]
+    fn inline_save_without_a_matching_preview_is_refused() {
+        use crate::document::test_support::TestDir;
+
+        let dir = TestDir::new();
+        let store = DocumentStore::default();
+        let grant = store
+            .establish_save_grant(None, dir.path().to_path_buf(), "target".to_owned())
+            .unwrap();
+
+        // 没有预览：即使声称已确认替换也不创建文件。
+        for decision in [SaveTargetDecision::Create, SaveTargetDecision::Replace] {
+            let error = save_previewed(&store, None, &grant.id, "notes.md", decision).unwrap_err();
+            assert_eq!(error.code, DocumentErrorCode::SaveConflict);
+        }
+        assert!(!dir.join("notes.md").exists());
+        assert!(store.current_save_grant(&grant.id).is_some());
+
+        // 其他文件名的预览不授权本次写入。
+        preview_before_save(&store, &grant.id, "other.md");
+        let error = save_previewed(
+            &store,
+            None,
+            &grant.id,
+            "notes.md",
+            SaveTargetDecision::Replace,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, DocumentErrorCode::SaveConflict);
+        assert!(!dir.join("notes.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn previewed_current_path_keeps_in_place_fingerprint_protection() {
+        use crate::document::test_support::TestDir;
+
+        let dir = TestDir::new();
+        let path = dir.join("current.txt");
+        std::fs::write(&path, b"original").unwrap();
+        // 文档经符号链接目录打开：授权目录是真实路径，与可信路径字面不同、规范化后相同。
+        let link_dir = dir.join("link");
+        std::os::unix::fs::symlink(dir.path(), &link_dir).unwrap();
+        let trusted = TrustedDocument {
+            path: link_dir.join("current.txt"),
+            display_name: "current.txt".to_owned(),
+            fingerprint: FileFingerprint::of(b"original"),
+            byte_count: 8,
+            ..test_trusted("/tmp/unused.txt")
+        };
+        let store = DocumentStore::default();
+        let id = store.create_active(trusted);
+        let grant = store
+            .establish_save_grant(
+                Some(id.clone()),
+                dir.path().to_path_buf(),
+                "target".to_owned(),
+            )
+            .unwrap();
+
+        // 打开之后、预览之前目标被外部修改。
+        std::fs::write(&path, b"external change").unwrap();
+        let preview = tauri::async_runtime::block_on(preview_save_target_inner(
+            &store,
+            &grant.id,
+            "current.txt",
+            Some(&id),
+            "",
+            &[],
+        ))
+        .unwrap();
+        assert!(preview.exists && preview.is_current_path);
+
+        // 仍按原路径的打开指纹校验，而不是把预览到的现状当作可替换基线。
+        let error = save_previewed(
+            &store,
+            Some(&id),
+            &grant.id,
+            "current.txt",
+            SaveTargetDecision::Create,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, DocumentErrorCode::SaveConflictContentChanged);
+        assert_eq!(std::fs::read(&path).unwrap(), b"external change");
+        assert!(store.current_save_grant(&grant.id).is_some());
+        assert_eq!(store.conflict_for(&id).unwrap().snapshot, b"draft");
+    }
+
+    /// 在子线程执行并以超时判定是否阻塞：返回 `None` 表示 5 秒内没有结束。
+    fn completes_promptly<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(work());
+        });
+        recv.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` 以 NUL 结尾且在调用期间有效；`mkfifo` 没有其他前置条件。
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_fingerprint_reads_regular_files_and_symlinks_but_never_waits_for_a_fifo() {
+        use crate::document::test_support::TestDir;
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new();
+        let regular = dir.join("regular.md");
+        std::fs::write(&regular, b"regular content").unwrap();
+        let regular_link = dir.join("regular-link.md");
+        symlink(&regular, &regular_link).unwrap();
+        // 较大的文件确认恢复阻塞读之后仍完整读取。
+        let large = dir.join("large.md");
+        let payload: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&large, &payload).unwrap();
+
+        for (path, content) in [
+            (&regular, &b"regular content"[..]),
+            (&regular_link, &b"regular content"[..]),
+            (&large, payload.as_slice()),
+        ] {
+            assert_eq!(
+                read_target_fingerprint(path).unwrap(),
+                FileFingerprint::of(content)
+            );
+        }
+
+        let fifo = dir.join("fifo");
+        make_fifo(&fifo);
+        let fifo_link = dir.join("fifo-link");
+        symlink(&fifo, &fifo_link).unwrap();
+        let directory = dir.join("directory");
+        std::fs::create_dir(&directory).unwrap();
+
+        // 没有写端的 FIFO、指向它的符号链接和目录都立即失败，而不是等待写端。
+        for path in [&fifo, &fifo_link, &directory] {
+            let path = path.clone();
+            let shown = path.display().to_string();
+            let result = completes_promptly(move || read_target_fingerprint(&path));
+            assert!(
+                matches!(result, Some(Err(DocumentError::Io(_)))),
+                "{shown} did not fail promptly"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_of_a_fifo_target_fails_promptly_without_a_writable_conclusion() {
+        use crate::document::test_support::TestDir;
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        use std::sync::Arc;
+
+        let dir = TestDir::new();
+        let store = Arc::new(DocumentStore::default());
+        let grant = store
+            .establish_save_grant(None, dir.path().to_path_buf(), "target".to_owned())
+            .unwrap();
+        let target = dir.join("notes.md");
+        std::fs::write(&target, b"first version").unwrap();
+        assert!(preview_before_save(&store, &grant.id, "notes.md").exists);
+        assert!(
+            store
+                .current_save_grant(&grant.id)
+                .unwrap()
+                .previewed
+                .is_some()
+        );
+        let preview_promptly = |file_name: &str| {
+            let store = Arc::clone(&store);
+            let grant_id = grant.id.clone();
+            let file_name = file_name.to_owned();
+            completes_promptly(move || {
+                tauri::async_runtime::block_on(preview_save_target_inner(
+                    &store,
+                    &grant_id,
+                    &file_name,
+                    None,
+                    "",
+                    &[],
+                ))
+            })
+        };
+
+        // 用户确认之前，已预览的文件被换成没有写端的 FIFO：预览及时报错，此前的结论作废。
+        std::fs::remove_file(&target).unwrap();
+        make_fifo(&target);
+        let refused = preview_promptly("notes.md")
+            .expect("preview of a FIFO must not block")
+            .unwrap_err();
+        assert_eq!(refused.code, DocumentErrorCode::SaveFailed);
+        assert!(
+            store
+                .current_save_grant(&grant.id)
+                .unwrap()
+                .previewed
+                .is_none()
+        );
+
+        // 即使带着旧的替换确认请求写入：没有预览结论，不写字节，FIFO 原样保留。
+        for decision in [SaveTargetDecision::Replace, SaveTargetDecision::Create] {
+            let error = save_previewed(&store, None, &grant.id, "notes.md", decision).unwrap_err();
+            assert_eq!(error.code, DocumentErrorCode::SaveConflict);
+        }
+        assert!(
+            std::fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // 指向 FIFO 的符号链接同样被拒绝，链接本身不会被当作目标替换。
+        let link = dir.join("notes-link.md");
+        symlink(&target, &link).unwrap();
+        let refused = preview_promptly("notes-link.md")
+            .expect("preview of a symlink to a FIFO must not block")
+            .unwrap_err();
+        assert_eq!(refused.code, DocumentErrorCode::SaveFailed);
+        assert!(
+            store
+                .current_save_grant(&grant.id)
+                .unwrap()
+                .previewed
+                .is_none()
+        );
+        let error = save_previewed(
+            &store,
+            None,
+            &grant.id,
+            "notes-link.md",
+            SaveTargetDecision::Replace,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, DocumentErrorCode::SaveConflict);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // 换回普通文件后改名保存可行：链接按它指向的普通文件读取指纹并完成替换。
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, b"regular again").unwrap();
+        let preview = preview_before_save(&store, &grant.id, "notes-link.md");
+        assert!(preview.exists && !preview.is_current_path);
+        assert!(matches!(
+            store.current_save_grant(&grant.id).unwrap().previewed,
+            Some((name, PreviewedTarget::Existing(fingerprint)))
+                if name == "notes-link.md"
+                    && fingerprint == FileFingerprint::of(b"regular again")
+        ));
+        save_previewed(
+            &store,
+            None,
+            &grant.id,
+            "notes-link.md",
+            SaveTargetDecision::Replace,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"draft");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_empty_previewed_target_swapped_to_a_fifo_fails_promptly() {
+        use crate::document::test_support::TestDir;
+        use std::os::unix::fs::FileTypeExt;
+        use std::sync::Arc;
+
+        let dir = TestDir::new();
+        let store = Arc::new(DocumentStore::default());
+        let grant = store
+            .establish_save_grant(None, dir.path().to_path_buf(), "target".to_owned())
+            .unwrap();
+        let target = dir.join("notes.md");
+        // 预览时目标是一个空文件：它的长度与 FIFO 相同。
+        std::fs::write(&target, b"").unwrap();
+        let preview = preview_before_save(&store, &grant.id, "notes.md");
+        assert!(preview.exists && !preview.is_current_path);
+
+        // 用户确认替换之前，空目标被换成没有写端的 FIFO：确认后的写入及时按冲突拒绝，
+        // 不写字节，FIFO 保留，也没有临时文件残留。
+        std::fs::remove_file(&target).unwrap();
+        make_fifo(&target);
+        let (store_to_save, grant_id) = (Arc::clone(&store), grant.id.clone());
+        let error = completes_promptly(move || {
+            save_previewed(
+                &store_to_save,
+                None,
+                &grant_id,
+                "notes.md",
+                SaveTargetDecision::Replace,
+            )
+        })
+        .expect("replacing a FIFO must not block")
+        .unwrap_err();
+        assert_eq!(error.code, DocumentErrorCode::SaveConflict);
+        assert!(
+            std::fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // 写入没有成功，目录授权未被消费：前端按同一名称重新预览。
+        assert!(store.current_save_grant(&grant.id).is_some());
+
+        let (store_to_preview, grant_id) = (Arc::clone(&store), grant.id.clone());
+        let refused = completes_promptly(move || {
+            tauri::async_runtime::block_on(preview_save_target_inner(
+                &store_to_preview,
+                &grant_id,
+                "notes.md",
+                None,
+                "",
+                &[],
+            ))
+        })
+        .expect("preview of a FIFO must not block")
+        .unwrap_err();
+        assert_eq!(refused.code, DocumentErrorCode::SaveFailed);
+        assert!(
+            store
+                .current_save_grant(&grant.id)
+                .unwrap()
+                .previewed
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stale_preview_result_never_replaces_the_latest_preview() {
+        use crate::document::test_support::TestDir;
+
+        let dir = TestDir::new();
+        let store = DocumentStore::default();
+        let grant = store
+            .establish_save_grant(None, dir.path().to_path_buf(), "target".to_owned())
+            .unwrap();
+        std::fs::write(dir.join("a.md"), b"a content").unwrap();
+        std::fs::write(dir.join("b.md"), b"b content").unwrap();
+        std::fs::create_dir(dir.join("directory")).unwrap();
+        let recorded = |store: &DocumentStore| {
+            store
+                .current_save_grant(&grant.id)
+                .unwrap()
+                .previewed
+                .clone()
+        };
+
+        // 两次预览交错：较早开始的 a 较晚结束，不能盖过较新的 b 的结论。
+        let a = open_target_preview(&store, &grant.id, "a.md", None, "", &[]).unwrap();
+        let b = open_target_preview(&store, &grant.id, "b.md", None, "", &[]).unwrap();
+        let (observed_a, observed_b) = (observe_target_preview(&a), observe_target_preview(&b));
+        settle_target_preview(&store, &b, observed_b).unwrap();
+        settle_target_preview(&store, &a, observed_a).unwrap();
+        assert!(matches!(recorded(&store), Some((name, _)) if name == "b.md"));
+
+        // 较早成功的预览在较新的预览失败之后才结束：旧结果作废，当前仍无结论。
+        let older = open_target_preview(&store, &grant.id, "a.md", None, "", &[]).unwrap();
+        let newer = open_target_preview(&store, &grant.id, "directory", None, "", &[]).unwrap();
+        let (observed_older, observed_newer) = (
+            observe_target_preview(&older),
+            observe_target_preview(&newer),
+        );
+        assert!(observed_newer.is_err());
+        settle_target_preview(&store, &newer, observed_newer).unwrap_err();
+        assert!(recorded(&store).is_none());
+        settle_target_preview(&store, &older, observed_older).unwrap();
+        assert!(recorded(&store).is_none());
+
+        // 反向：较新的预览先登记，较早的失败结果随后到达，不清除较新的结论。
+        let older = open_target_preview(&store, &grant.id, "directory", None, "", &[]).unwrap();
+        let newer = open_target_preview(&store, &grant.id, "b.md", None, "", &[]).unwrap();
+        let (observed_older, observed_newer) = (
+            observe_target_preview(&older),
+            observe_target_preview(&newer),
+        );
+        settle_target_preview(&store, &newer, observed_newer).unwrap();
+        assert!(recorded(&store).is_some());
+        assert_eq!(
+            settle_target_preview(&store, &older, observed_older)
+                .unwrap_err()
+                .code,
+            DocumentErrorCode::SaveFailed
+        );
+        assert!(recorded(&store).is_some());
+
+        // 观测期间授权被消费：结论无处登记，按授权缺失返回。
+        let late = open_target_preview(&store, &grant.id, "a.md", None, "", &[]).unwrap();
+        let observed_late = observe_target_preview(&late);
+        store.take_save_grant(&grant.id);
+        assert_eq!(
+            settle_target_preview(&store, &late, observed_late)
+                .unwrap_err()
+                .code,
+            DocumentErrorCode::MissingGrant
+        );
     }
 
     #[test]
@@ -4590,14 +5413,23 @@ mod tests {
 
         // 保存目标解析按 grant.document_id == None 归属成立；路径为授权目录 + 校验过的文件名，
         // 不会扩大为任意路径写入。
-        let (target_path, trusted_opt) =
+        let (target_path, trusted_opt, previewed) =
             resolve_save_target(&store, None, &untitled_grant.id, "saved.txt").unwrap();
         assert_eq!(target_path, dir.path().join("saved.txt"));
         assert!(trusted_opt.is_none());
+        assert!(previewed.is_none());
 
         // 预览目标不写盘。
         assert_eq!(
-            preview_target(dir.path(), "saved.txt", None, None, &[]).unwrap(),
+            tauri::async_runtime::block_on(preview_save_target_inner(
+                &store,
+                &untitled_grant.id,
+                "saved.txt",
+                None,
+                "",
+                &[],
+            ))
+            .unwrap(),
             TargetPreview {
                 exists: false,
                 is_current_path: false,
@@ -4611,6 +5443,7 @@ mod tests {
             None,
             &untitled_grant.id,
             "saved.txt",
+            SaveTargetDecision::Create,
             TextEncoding::Utf8 { bom: false },
             LineEnding::Lf,
             "untitled content".to_owned(),

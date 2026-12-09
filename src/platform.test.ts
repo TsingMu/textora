@@ -201,6 +201,7 @@ describe("inline save-as IPC", () => {
       id: "doc-1",
       directoryId: "grant-1",
       fileName: "报告 100%.txt",
+      targetDecision: "replace",
       encoding: "utf8-bom",
       lineEnding: "crlf",
       content: "内容",
@@ -215,6 +216,7 @@ describe("inline save-as IPC", () => {
       headers: {
         "textora-directory-id": "grant-1",
         "textora-file-name": "%E6%8A%A5%E5%91%8A%20100%25.txt",
+        "textora-target-decision": "replace",
         "textora-encoding": "utf8-bom",
         "textora-line-ending": "crlf",
         "textora-document-id": "doc-1",

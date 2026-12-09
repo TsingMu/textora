@@ -25,10 +25,12 @@ import { Editor, type ColumnSequenceTarget, type EditorHandle } from "./Editor";
 import type { FenceFormatFailure } from "./fenceFormatting";
 import { MarkdownWysiwygEditor } from "./MarkdownWysiwygEditor";
 import {
+  completedSaveFileName,
   effectiveDocumentLanguage,
   isLanguageMode,
   languageDisplayName,
   suggestedSaveFileName,
+  type LanguageMode,
 } from "./languageRecognition";
 import {
   activeDocument,
@@ -97,6 +99,7 @@ import {
   type KnownDocumentPath,
   type LineEndingChoice,
   type SaveDirectoryGrant,
+  type SaveTargetDecision,
   SYSTEM_OPEN_REQUESTED_EVENT,
   type SystemOpenRejection,
 } from "./platform";
@@ -403,6 +406,8 @@ function App() {
   } | null>(null);
   const saveAsPanelRevisionRef = useRef(0);
   const firstSaveMenuTargetRef = useRef<{ tabId: string; documentId: string } | null>(null);
+  // 首次保存面板发起时无路径标签的临时 Syntax；确认时的扩展名补全沿用该值。
+  const firstSaveSyntaxModeRef = useRef<LanguageMode>("plain-text");
   const externalReloadsRef = useRef(new Set<string>());
   const focusRefreshesRef = useRef(new Set<string>());
   const previewContentRef = useRef<HTMLDivElement>(null);
@@ -1661,6 +1666,7 @@ function App() {
       firstSaveTab !== undefined
         ? suggestedSaveFileName(current.displayName, firstSaveTab.syntaxMode)
         : null;
+    firstSaveSyntaxModeRef.current = firstSaveTab?.syntaxMode ?? "plain-text";
     const revision = saveAsPanelRevisionRef.current + 1;
     saveAsPanelRevisionRef.current = revision;
     const showPanel = () => {
@@ -1763,9 +1769,16 @@ function App() {
     }
   }
 
-  async function performSaveAs(panel: SaveAsPanelState) {
+  // fileName 必须是目标预览使用的最终名称，decision 必须与那次预览的结论一致：后端只按
+  // 同一授权目录与文件名记录的预览落盘，预览之后出现或变化的目标不会被静默覆盖。
+  async function performSaveAs(
+    directory: SaveDirectoryGrant,
+    fileName: string,
+    decision: SaveTargetDecision,
+  ) {
     if (!validateFirstSaveMenuTarget()) return;
     const current = sessionRef.current;
+    const revision = saveAsPanelRevisionRef.current;
     const tabId = tabSessionRef.current.activeTabId;
     const documentId = current.path === null ? null : current.id;
     const closeIntent = closeIntentRef.current;
@@ -1787,8 +1800,9 @@ function App() {
     try {
       const descriptor = await saveAsAt({
         id: documentId,
-        directoryId: panel.directory!.id,
-        fileName: panel.fileName,
+        directoryId: directory.id,
+        fileName,
+        targetDecision: decision,
         encoding: saveFormat.encoding,
         lineEnding: saveFormat.lineEnding,
         content: current.content,
@@ -1810,6 +1824,28 @@ function App() {
       const error: DocumentCommandError = isDocumentCommandError(err)
         ? err
         : { code: "save-failed", message: "save request failed" };
+      if (error.code === "save-conflict") {
+        // 目标在预览之后出现或变化，后端没有写入任何字节。保留草稿并按同一最终名称
+        // 重新预览：需覆盖时等待 Replace，不沿用旧的确认，也不自动重试。用户刚确认过
+        // 替换时附上说明，避免原样重现的提示被误读为已经保存。
+        updateTarget(cancelSave);
+        setSaveAsPanel((value) => ({
+          ...value,
+          status: "previewing",
+          replacePending: false,
+          errorMessage: null,
+        }));
+        await previewThenSave(
+          directory,
+          fileName,
+          revision,
+          false,
+          decision === "replace"
+            ? "The file changed on disk after it was checked. Nothing was written."
+            : null,
+        );
+        return;
+      }
       if (error.code === "save-conflict-content-changed") {
         setSaveAsPanel((value) => ({ ...value, open: false, status: "idle" }));
         setConflictOperation({ status: "idle", errorMessage: null });
@@ -1851,22 +1887,46 @@ function App() {
       return;
     }
     if (saveAsPanel.replacePending) {
-      await performSaveAs(saveAsPanel);
+      // 输入或目录一旦变化都会清除覆盖确认，面板中的名称即上次预览的最终名称。
+      await performSaveAs(saveAsPanel.directory, saveAsPanel.fileName, "replace");
       return;
     }
 
     const revision = saveAsPanelRevisionRef.current;
+    // 文件名校验针对原始输入；首次保存为无扩展名的输入补全所选 Syntax 的扩展名，
+    // 补全后的名称同时用于目标预览与写盘。
+    const fileName =
+      session.path === null
+        ? completedSaveFileName(
+            saveAsPanel.fileName,
+            firstSaveSyntaxModeRef.current,
+          )
+        : saveAsPanel.fileName;
     setSaveAsPanel((panel) => ({
       ...panel,
+      fileName,
       status: "previewing",
       errorMessage: null,
     }));
-    const documentId = session.path === null ? null : session.id;
+    await previewThenSave(saveAsPanel.directory, fileName, revision, true);
+  }
+
+  // 以最终名称预览目标并决定下一步：需覆盖确认时停在面板等待 Replace，否则以 create 写入。
+  // 写入被拒后以 allowCreate=false 复用：目标若已再次消失，只提示用户重新确认，不自动重试；
+  // promptNote 是此时重新提示覆盖所附的说明。
+  async function previewThenSave(
+    directory: SaveDirectoryGrant,
+    fileName: string,
+    revision: number,
+    allowCreate: boolean,
+    promptNote: string | null = null,
+  ): Promise<void> {
+    const current = sessionRef.current;
     try {
       const preview = await previewSaveTarget({
-        id: documentId,
-        directoryId: saveAsPanel.directory.id,
-        fileName: saveAsPanel.fileName,
+        id: current.path === null ? null : current.id,
+        directoryId: directory.id,
+        fileName,
         currentTabId: tabSessionRef.current.activeTabId,
         knownDocuments: knownDocumentPathsForTabs(tabSessionRef.current),
       });
@@ -1887,10 +1947,21 @@ function App() {
           ...panel,
           status: "idle",
           replacePending: true,
+          errorMessage: promptNote,
         }));
         return;
       }
-      await performSaveAs(saveAsPanel);
+      if (!allowCreate) {
+        setSaveAsPanel((panel) => ({
+          ...panel,
+          status: "idle",
+          replacePending: false,
+          errorMessage:
+            "The file changed on disk while saving. Nothing was written. Save again to retry.",
+        }));
+        return;
+      }
+      await performSaveAs(directory, fileName, "create");
     } catch (err) {
       if (saveAsPanelRevisionRef.current !== revision) return;
       const error: DocumentCommandError = isDocumentCommandError(err)
@@ -3302,8 +3373,9 @@ function App() {
             )}
             {saveAsPanel.replacePending && (
               <p className="save-as-replace-warning" role="alert">
-                A file with this name already exists in the selected location.
-                Replace it?
+                A file named "{saveAsPanel.fileName}" already exists in "
+                {saveAsPanel.directory?.displayName ?? "the selected location"}
+                ". Replace it?
               </p>
             )}
             {saveAsPanel.errorMessage !== null && (

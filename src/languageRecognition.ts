@@ -147,6 +147,27 @@ export function suggestedSaveFileName(
   return `${displayName}.${PREFERRED_SUFFIXES[mode]}`;
 }
 
+/**
+ * 首次保存确认时的文件名补全：非 `Plain Text` 模式为无扩展名的文件名补上首选后缀。
+ * 已有扩展名保留原样（如 `notes.CUSTOM`，大小写与能否识别为语言均不影响）；单个前导点
+ * 不算扩展名（`.env` → `.env.md`），末尾的点直接用作分隔符（`notes.` → `notes.md`）；
+ * `Plain Text` 按输入返回。
+ */
+export function completedSaveFileName(
+  fileName: string,
+  mode: LanguageMode,
+): string {
+  if (mode === "plain-text") {
+    return fileName;
+  }
+  const dot = extensionDot(fileName);
+  if (dot >= 0 && dot < fileName.length - 1) {
+    return fileName;
+  }
+  const base = fileName.endsWith(".") ? fileName : `${fileName}.`;
+  return `${base}${PREFERRED_SUFFIXES[mode]}`;
+}
+
 /** 取路径最后一段作为文件名；同时识别 `/` 与 `\` 以兼容 Windows 风格路径片段。 */
 function basename(path: string): string {
   const normalized = path.replace(/\\/g, "/");
@@ -154,13 +175,19 @@ function basename(path: string): string {
   return slash >= 0 ? normalized.slice(slash + 1) : normalized;
 }
 
+/** 文件名中扩展名分隔点的位置：单个前导点不算扩展名，无分隔点时返回 -1。 */
+function extensionDot(fileName: string): number {
+  const dot = fileName.lastIndexOf(".");
+  return dot > 0 ? dot : -1;
+}
+
 /**
  * 文件名的小写扩展名（不含点）。隐藏文件（如 `.gitignore`）与无扩展名文件返回空串，
  * 由调用方退化为普通文本。
  */
 function lowerExtension(fileName: string): string {
-  const dot = fileName.lastIndexOf(".");
-  if (dot <= 0) {
+  const dot = extensionDot(fileName);
+  if (dot < 0) {
     return "";
   }
   return fileName.slice(dot + 1).toLowerCase();
