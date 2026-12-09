@@ -24,6 +24,7 @@ import {
 import { Editor, type ColumnSequenceTarget, type EditorHandle, type FenceFormatMenuTarget } from "./Editor";
 import type { FenceFormatFailure } from "./fenceFormatting";
 import { MarkdownWysiwygEditor } from "./MarkdownWysiwygEditor";
+import { ContextMenu, type ContextMenuAnchor } from "./ContextMenu";
 import {
   completedSaveFileName,
   effectiveDocumentLanguage,
@@ -65,6 +66,7 @@ import {
   isDocumentCommandError,
   lineEndingDisplayName,
   lineEndingToChoice,
+  openContainingFolder,
   pickSaveDirectory,
   prepareExternalConflict,
   prepareExternalReload,
@@ -140,6 +142,23 @@ const initialPlaceholderTabId = initialTabs.tabs[0].tabId;
 let tauriEventModulePromise: Promise<typeof import("@tauri-apps/api/event")> | null =
   null;
 let editorMenuRevision = 0;
+
+type ContainingFolderTarget = {
+  tabId: string;
+  documentId: string;
+  path: string;
+};
+
+type TabContextMenu = ContainingFolderTarget & {
+  anchor: ContextMenuAnchor;
+  trigger: HTMLButtonElement;
+};
+
+function containingFolderTab(state: TabSessionState, target: ContainingFolderTarget) {
+  return state.tabs.find(({ tabId, document }) =>
+    tabId === target.tabId && document.id === target.documentId && document.path === target.path,
+  );
+}
 
 function canSaveDocument(document: DocumentSession): boolean {
   return (
@@ -289,6 +308,9 @@ function describeSystemOpenRejection(reason: SystemOpenRejection): string {
 
 function App() {
   const [tabSession, setTabSession] = useState<TabSessionState>(initialTabs);
+  const [tabMenu, setTabMenu] = useState<TabContextMenu | null>(null);
+  const [folderError, setFolderError] = useState<ContainingFolderTarget | null>(null);
+  const folderRequest = useRef(0);
   const session = activeDocument(tabSession);
   const activeTab = tabSession.tabs.find(
     (tab) => tab.tabId === tabSession.activeTabId,
@@ -2001,6 +2023,42 @@ function App() {
     setTabSession((current) => switchActiveTab(current, tabId));
   }
 
+  function openTabMenu(
+    tabId: string,
+    trigger: HTMLButtonElement,
+    anchor: ContextMenuAnchor,
+  ): boolean {
+    const tab = tabSessionRef.current.tabs.find((item) => item.tabId === tabId);
+    if (tabsAreLocked() || !tab || tab.document.path === null || isBusy(tab.document)) {
+      return false;
+    }
+    setTabMenu({ tabId, documentId: tab.document.id, path: tab.document.path, trigger, anchor });
+    return true;
+  }
+
+  function dismissTabMenu(menu: TabContextMenu, restoreFocus: boolean) {
+    setTabMenu(null);
+    if (restoreFocus && menu.trigger.isConnected) {
+      menu.trigger.focus({ preventScroll: true });
+    }
+  }
+
+  async function handleOpenContainingFolder(menu: TabContextMenu) {
+    dismissTabMenu(menu, true);
+    const tab = containingFolderTab(tabSessionRef.current, menu);
+    if (tabsAreLocked() || !tab || isBusy(tab.document)) return;
+    const target = { tabId: menu.tabId, documentId: menu.documentId, path: menu.path };
+    const request = ++folderRequest.current;
+    setFolderError(null);
+    try {
+      await openContainingFolder(target.documentId);
+    } catch {
+      if (request === folderRequest.current && containingFolderTab(tabSessionRef.current, target)) {
+        setFolderError(target);
+      }
+    }
+  }
+
   async function handleCloseTab(tabId: string) {
     if (tabsAreLocked()) return;
     const tab = tabSessionRef.current.tabs.find((item) => item.tabId === tabId);
@@ -2829,6 +2887,15 @@ function App() {
     setMarkdownMermaidPreviews,
   ]);
 
+  const tabMenuTarget = tabMenu && containingFolderTab(tabSession, tabMenu);
+  const visibleTabMenu = tabMenu && tabMenuTarget && !tabsAreLocked() &&
+    !isBusy(tabMenuTarget.document) ? tabMenu : null;
+  const folderErrorTab = folderError && containingFolderTab(tabSession, folderError);
+  useEffect(() => {
+    if (tabMenu && !visibleTabMenu) setTabMenu(null);
+    if (folderError && !folderErrorTab) setFolderError(null);
+  }, [tabMenu, visibleTabMenu, folderError, folderErrorTab]);
+
   return (
     <main className="app-shell">
       <header className="titlebar" data-tauri-drag-region>
@@ -2878,7 +2945,28 @@ function App() {
                 aria-current={
                   tab.tabId === tabSession.activeTabId ? "page" : undefined
                 }
-                onClick={() => handleSwitchTab(tab.tabId)}
+                aria-haspopup={tab.document.path !== null ? "menu" : undefined}
+                onClick={(event) => {
+                  if (!event.ctrlKey) handleSwitchTab(tab.tabId);
+                }}
+                onContextMenu={(event) => {
+                  const { clientX: x, clientY: y } = event;
+                  if (openTabMenu(tab.tabId, event.currentTarget, { x, top: y, bottom: y })) {
+                    event.preventDefault();
+                  }
+                }}
+                onKeyDown={(event) => {
+                  const keyboardMenu = event.key === "ContextMenu" ||
+                    (event.shiftKey && event.key === "F10") ||
+                    (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey &&
+                      event.key.toLowerCase() === "m");
+                  if (!keyboardMenu || event.repeat || event.nativeEvent.isComposing) return;
+                  const { left: x, top, bottom } = event.currentTarget.getBoundingClientRect();
+                  if (openTabMenu(tab.tabId, event.currentTarget, { x, top, bottom })) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }
+                }}
                 disabled={tabsAreLocked() && tab.tabId !== tabSession.activeTabId}
               >
                 <span className="document-tab-title">{tab.document.displayName}</span>
@@ -2909,6 +2997,24 @@ function App() {
             +
           </button>
         </div>
+
+        {visibleTabMenu && tabMenuTarget && (
+          <ContextMenu
+            className="file-tab-context-menu"
+            label={`File actions for ${tabMenuTarget.document.displayName}`}
+            anchor={visibleTabMenu.anchor}
+            onDismiss={(restoreFocus) => dismissTabMenu(visibleTabMenu, restoreFocus)}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => void handleOpenContainingFolder(visibleTabMenu)}
+            >
+              Open Containing Folder
+            </button>
+          </ContextMenu>
+        )}
 
         <div
           className={`editor-panel ${
@@ -3054,6 +3160,14 @@ function App() {
                 className="notice-dismiss"
                 onClick={() => setSystemOpenNotice(null)}
               >
+                Dismiss
+              </button>
+            </div>
+          )}
+          {folderErrorTab && (
+            <div className="notice notice-error" role="alert">
+              <span>Could not open the containing folder for {folderErrorTab.document.displayName} in Finder.</span>
+              <button type="button" className="notice-dismiss" onClick={() => setFolderError(null)}>
                 Dismiss
               </button>
             </div>

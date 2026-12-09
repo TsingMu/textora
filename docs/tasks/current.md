@@ -12,6 +12,12 @@
 
 ## 最近完成
 
+### T09：在 Finder 中打开文件所在文件夹
+
+- **状态**：已完成 · 2026-12-09 开始并完成
+- **TASK / RESULT**：[实施与验收计划](T09-open-containing-folder/TASK.md) / [验收与复核](T09-open-containing-folder/RESULT.md)
+- **结果与验证**：文件标签右键打开对应的 Finder 目录，菜单项以底色提示焦点。798 项前端、195 项 Rust 测试及 macOS release 实机验收通过。
+
 ### T07-07：将代码块格式化迁入 macOS Edit 菜单
 
 - **状态**：已完成 · 2026-12-09 开始并完成
@@ -23,9 +29,3 @@
 - **状态**：已完成 · 2026-12-09 开始并完成
 - **TASK / RESULT**：[实施与验收计划](T08-first-save-extension/TASK.md) / [验收与复审](T08-first-save-extension/RESULT.md)
 - **结果与验证**：首次保存按所选语法模式补扩展名，目标变化时保留草稿并停止写入。Codex 复跑 790 项前端、193 项 Rust 测试并核对最终 macOS 候选实机证据。
-
-### T07-06：将列块序列填充迁入 macOS Edit 菜单
-
-- **状态**：已完成 · 2026-12-02 开始并完成
-- **TASK / RESULT**：[实施与验收计划](T07-native-editor-menu/T07-06-column-sequence/TASK.md) / [验收与复审](T07-native-editor-menu/T07-06-column-sequence/RESULT.md)
-- **结果与验证**：Edit 菜单与 ⌥⌘N 共用序列填充，填充与随后输入可分别撤销。771 项前端、183 项 Rust 测试及 macOS release 验收通过。

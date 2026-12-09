@@ -845,6 +845,7 @@ pub fn run() {
             ipc::reload_from_conflict,
             ipc::force_overwrite,
             ipc::check_target_exists,
+            ipc::open_containing_folder,
             ipc::close_document,
             request_app_exit,
             initialize_word_wrap_menu,

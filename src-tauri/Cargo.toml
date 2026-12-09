@@ -37,10 +37,10 @@ percent-encoding = "2"
 notify = "8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Reuse the AppKit/WebKit runtime already bundled by Tauri for paginated PDF output.
+# Reuse the AppKit/WebKit runtime for PDF output and Finder integration.
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL", "NSDictionary", "NSGeometry", "NSObject"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPrintInfo", "NSPrintOperation", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPrintInfo", "NSPrintOperation", "NSView", "NSWindow", "NSWorkspace"] }
 
 [target.'cfg(unix)'.dependencies]
 # 目标预览以 O_NONBLOCK 打开并校验普通文件，避免无写端的 FIFO 阻塞；std 不暴露 fcntl。

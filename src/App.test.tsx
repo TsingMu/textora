@@ -352,6 +352,16 @@ async function emitSystemOpenRequest() {
   });
 }
 
+async function openFileTabMenu(tab: Element) {
+  await act(async () => {
+    tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+  });
+}
+
+function folderMenuItem(): HTMLButtonElement | null {
+  return document.querySelector('[role="menu"][aria-label^="File actions for"] [role="menuitem"]');
+}
+
 function dispatchOpenMenu(revision = tauriEventMock.editorMenu.revision) {
   expect(tauriEventMock.editorMenuHandler).toBeTypeOf("function");
   tauriEventMock.editorMenuHandler?.({ command: "open", revision });
@@ -7592,6 +7602,101 @@ describe("App system file open flow", () => {
     readOnly: false,
   };
 
+  it("opens the folder of the clicked background tab even when file names match", async () => {
+    await act(async () => root.render(<App />));
+    sessionCommandsMock.systemOpenResults.push(
+      { kind: "opened", source: "drag-drop", descriptor: droppedDescriptor },
+      {
+        kind: "opened",
+        source: "finder",
+        descriptor: { ...droppedDescriptor, id: "doc-second", path: "/tmp/elsewhere/dropped.md" },
+      },
+    );
+    await emitSystemOpenRequest();
+    await vi.waitFor(() => expect(container.querySelectorAll(".document-tab-select")).toHaveLength(3));
+    const [untitled, background, active] = container.querySelectorAll<HTMLButtonElement>(".document-tab-select");
+
+    await act(async () => {
+      const editable = container.querySelector<HTMLElement>(".cm-content")!;
+      editable.textContent = "unsaved edits";
+      editable.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+    });
+    await vi.waitFor(() => expect(active.querySelector('[aria-label="Modified"]')).not.toBeNull());
+
+    await openFileTabMenu(untitled);
+    expect(folderMenuItem()).toBeNull();
+    await openFileTabMenu(background);
+    expect(folderMenuItem()?.textContent?.trim()).toBe("Open Containing Folder");
+    await act(async () => {
+      folderMenuItem()!.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Escape", bubbles: true, cancelable: true,
+      }));
+    });
+    expect(folderMenuItem()).toBeNull();
+    expect(document.activeElement).toBe(background);
+    await openFileTabMenu(background);
+    await act(async () => {
+      active.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    });
+    expect(folderMenuItem()).toBeNull();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "open_containing_folder")).toEqual([]);
+
+    // The default mock rejects unknown commands, exercising the dismissible Finder error.
+    await act(async () => {
+      background.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "m", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    await act(async () => {
+      folderMenuItem()!.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Enter", bubbles: true, cancelable: true,
+      }));
+    });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "open_containing_folder"))
+      .toEqual([["open_containing_folder", { id: "doc-drop" }]]);
+    expect(active.getAttribute("aria-current")).toBe("page");
+    expect(active.querySelector('[aria-label="Modified"]')).not.toBeNull();
+    expect(container.querySelector(".cm-content")?.textContent).toBe("unsaved edits");
+    const alert = [...container.querySelectorAll('[role="alert"]')].find(
+      (notice) => notice.textContent?.includes("Could not open the containing folder for dropped.md"),
+    );
+    expect(alert).toBeDefined();
+    await act(async () => alert!.querySelector<HTMLButtonElement>("button")!.click());
+    expect(alert?.isConnected).toBe(false);
+  });
+
+  it("discards a Finder failure that returns after the target tab closes", async () => {
+    let rejectFolderRequest!: (error: Error) => void;
+    const folderRequest = new Promise<never>((_, reject) => {
+      rejectFolderRequest = reject;
+    });
+    const invokeDefault = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => {
+      if (cmd === "open_containing_folder") return folderRequest;
+      if (cmd === "close_document") return Promise.resolve();
+      return invokeDefault(cmd, args);
+    });
+    await act(async () => root.render(<App />));
+    sessionCommandsMock.systemOpenResults.push(
+      { kind: "opened", source: "drag-drop", descriptor: droppedDescriptor },
+    );
+    await emitSystemOpenRequest();
+    const tab = await vi.waitFor(() => {
+      const selected = container.querySelector<HTMLButtonElement>(".document-tab.is-active .document-tab-select")!;
+      expect(selected.textContent).toBe("dropped.md");
+      return selected;
+    });
+    await openFileTabMenu(tab);
+    await act(async () => folderMenuItem()!.click());
+    await act(async () => {
+      tab.parentElement!.querySelector<HTMLButtonElement>(".document-tab-close")!.click();
+    });
+    await vi.waitFor(() => expect(tab.isConnected).toBe(false));
+
+    await act(async () => rejectFolderRequest(new Error("Finder unavailable")));
+    expect(container.textContent).not.toContain("Could not open the containing folder");
+  });
+
   it("adopts a dropped file as a new active tab without replacing the current tab", async () => {
     await act(async () => {
       root.render(<App />);
@@ -9942,7 +10047,7 @@ describe("App first-save file name", () => {
   function mockFirstSaveBackend(config: {
     prepare?: (documentId: string | null) => unknown;
     preview?: (target: { directoryId: string; fileName: string }) => unknown;
-    save?: (fileName: string) => unknown;
+    save?: (fileName: string, directoryId: string) => unknown;
     /** 首次写入以此错误拒绝，模拟目标在预览后出现或变化；之后的写入成功。 */
     rejectFirstSave?: unknown;
     openedDocument?: unknown;
@@ -9992,7 +10097,7 @@ describe("App first-save file name", () => {
             options?.headers["textora-file-name"] ?? "",
           );
           if (config.save !== undefined) {
-            return config.save(fileName);
+            return config.save(fileName, options?.headers["textora-directory-id"] ?? "");
           }
           if (config.rejectFirstSave !== undefined && firstSave) {
             firstSave = false;
@@ -10023,6 +10128,50 @@ describe("App first-save file name", () => {
         ],
     );
   }
+
+  it("enables the folder action after first save and invalidates an open menu during Save As", async () => {
+    mockFirstSaveBackend({
+      save: (fileName, directoryId) => ({
+        id: "doc-saved",
+        path: `/tmp/${directoryId}/${fileName}`,
+        displayName: fileName,
+        byteCount: 0,
+        encoding: { utf8: { bom: false } },
+        lineEnding: "lf",
+        fingerprint: { sizeBytes: 0, sha256: "saved" },
+        readOnly: false,
+      }),
+    });
+    await act(async () => root.render(<App />));
+    const tab = container.querySelector<HTMLButtonElement>(".document-tab-select")!;
+    await openFileTabMenu(tab);
+    expect(folderMenuItem()).toBeNull();
+
+    const input = await openFirstSavePanel();
+    await setPanelFileName(input, "saved.txt");
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => expect(tab.textContent).toBe("saved.txt"));
+    await openFileTabMenu(tab);
+    const originalItem = folderMenuItem();
+    expect(originalItem).not.toBeNull();
+
+    await act(async () => dispatchSaveAsMenu());
+    await vi.waitFor(() => expect(container.querySelector(".save-as-dialog")).not.toBeNull());
+    expect(originalItem?.isConnected).toBe(false);
+    await clickPanelButton(".save-as-location-button");
+    await vi.waitFor(() => expect(container.querySelector(".save-as-location")?.textContent).toContain("documents"));
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => expect(container.querySelector(".save-as-dialog")).toBeNull());
+    expect(folderMenuItem()).toBeNull();
+    expect(backendCalls("open_containing_folder")).toEqual([]);
+
+    await openFileTabMenu(tab);
+    await act(async () => folderMenuItem()!.click());
+    expect(writtenSaveHeaders()["textora-directory-id"]).toBe("grant-default");
+    expect((backendCalls("save_document_as_at")[1][2] as { headers: Record<string, string> })
+      .headers["textora-directory-id"]).toBe("grant-other");
+    expect(backendCalls("open_containing_folder")).toEqual([["open_containing_folder", { id: "doc-saved" }]]);
+  });
 
   it("prefills the suggested file name from the temporary syntax mode", async () => {
     await act(async () => {

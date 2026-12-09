@@ -2213,6 +2213,77 @@ pub async fn check_target_exists(
         .map_err(DocumentCommandError::from_open_core)
 }
 
+fn containing_folder(path: &Path) -> Result<PathBuf, String> {
+    let parent = path
+        .parent()
+        .filter(|parent| parent.is_absolute() && parent.is_dir())
+        .ok_or("The containing folder is unavailable")?;
+    Ok(parent.to_path_buf())
+}
+
+fn folder_document_path(store: &DocumentStore, id: &str) -> Result<PathBuf, &'static str> {
+    store
+        .active_path_for(id)
+        .ok_or("The document is no longer associated with a file")
+}
+
+#[cfg(target_os = "macos")]
+fn open_folder_in_finder(directory: &Path) -> Result<(), String> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::NSString;
+
+    let path = directory.to_str().ok_or("The folder path is invalid")?;
+    // Give Finder the root folder without selecting an item or invoking a default handler.
+    let opened = NSWorkspace::sharedWorkspace()
+        .selectFile_inFileViewerRootedAtPath(None, &NSString::from_str(path));
+    if opened {
+        Ok(())
+    } else {
+        Err("Finder could not open the containing folder".into())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_folder_in_finder(_: &Path) -> Result<(), String> {
+    Err("Finder is only available on macOS".into())
+}
+
+#[tauri::command]
+pub async fn open_containing_folder(
+    id: String,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, DocumentStore>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Finder is only available from the main window".into());
+    }
+    let path = folder_document_path(&state, &id)?;
+    let (path, directory) = tauri::async_runtime::spawn_blocking(move || {
+        let directory = containing_folder(&path)?;
+        Ok::<_, String>((path, directory))
+    })
+    .await
+    .map_err(|_| "The containing folder check could not complete")??;
+
+    let app = window.app_handle().clone();
+    let (send, mut receive) = tauri::async_runtime::channel(1);
+    window
+        .run_on_main_thread(move || {
+            let store = app.state::<DocumentStore>();
+            let result = if folder_document_path(&store, &id).as_ref() == Ok(&path) {
+                open_folder_in_finder(&directory)
+            } else {
+                Err("The document is no longer associated with that file".into())
+            };
+            let _ = send.try_send(result);
+        })
+        .map_err(|_| "The Finder request could not be scheduled")?;
+    receive
+        .recv()
+        .await
+        .ok_or("The Finder request did not complete")?
+}
+
 /// 关闭文档：清除后端活动文档关联与待解决冲突状态。用于「保留」（解除路径关联后
 /// 文档变为内存 Untitled）和「不保留」（关闭文档）两个分支。未知 id 明确拒绝，避免
 /// 前端在后端状态未改变时提交本地会话转换。
@@ -3013,6 +3084,45 @@ fn build_saved_descriptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finder_uses_only_adopted_paths_and_follows_save_as_association() {
+        let store = DocumentStore::default();
+        assert!(folder_document_path(&store, "unknown").is_err());
+        store.store_open(
+            "doc".to_owned(),
+            b"text".to_vec(),
+            test_trusted("/tmp/source/note.txt"),
+        );
+        assert!(folder_document_path(&store, "doc").is_err());
+        assert_eq!(store.take_content("doc"), Some(b"text".to_vec()));
+        assert_eq!(
+            folder_document_path(&store, "doc").unwrap(),
+            Path::new("/tmp/source/note.txt")
+        );
+        store.reassociate_active("doc", test_trusted("/tmp/destination/note.txt"));
+        assert_eq!(
+            folder_document_path(&store, "doc").unwrap(),
+            Path::new("/tmp/destination/note.txt")
+        );
+        assert!(store.close_active("doc"));
+        assert!(folder_document_path(&store, "doc").is_err());
+    }
+
+    #[test]
+    fn finder_checks_the_direct_parent_independently_of_the_file() {
+        use crate::document::test_support::TestDir;
+
+        let root = TestDir::new();
+        let parent = root.join("含空格 folder");
+        let document = parent.join("note.txt");
+        assert!(containing_folder(&document).is_err());
+        std::fs::create_dir(&parent).unwrap();
+        assert_eq!(containing_folder(&document).unwrap(), parent);
+        std::fs::write(root.join("plain-file"), b"text").unwrap();
+        assert!(containing_folder(&root.join("plain-file/note.txt")).is_err());
+        assert!(containing_folder(Path::new("relative/note.txt")).is_err());
+    }
 
     #[test]
     fn system_open_request_uses_document_core_and_detects_existing_document() {

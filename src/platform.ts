@@ -438,6 +438,10 @@ export async function checkTargetExists(id: string): Promise<boolean> {
   return invoke<boolean>("check_target_exists", { id });
 }
 
+export async function openContainingFolder(id: string): Promise<void> {
+  return invoke<void>("open_containing_folder", { id });
+}
+
 /**
  * 关闭文档：清除后端活动文档关联与冲突状态。用于「保留」（解除路径关联）和
  * 「不保留」（关闭文档）两个分支。未知 id 为安全 no-op。
