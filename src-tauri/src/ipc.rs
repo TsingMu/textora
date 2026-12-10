@@ -89,7 +89,7 @@ impl DocumentCommandError {
             ),
             DocumentError::InvalidEncoding => Self::new(
                 DocumentErrorCode::UnsupportedEncoding,
-                "file is not valid UTF-8 or strict GBK/CP936",
+                "file is not valid UTF-8, strict GBK/CP936, or GB18030 containing a four-byte character",
             ),
             DocumentError::ChangedDuringRead => Self::new(
                 DocumentErrorCode::ChangedDuringRead,
@@ -2351,6 +2351,7 @@ fn parse_encoding_header(
         "utf8" => Ok(TextEncoding::Utf8 { bom: false }),
         "utf8-bom" => Ok(TextEncoding::Utf8 { bom: true }),
         "gbk" => Ok(TextEncoding::Gbk),
+        "gb18030" => Ok(TextEncoding::Gb18030),
         _ => Err(DocumentCommandError::new(
             DocumentErrorCode::UnsupportedEncoding,
             "unsupported save encoding",
@@ -2960,6 +2961,16 @@ async fn save_document_as_at_inner(
 ) -> Result<DocumentDescriptor, DocumentCommandError> {
     let (path, trusted_opt, previewed) =
         resolve_save_target(store, document_id, directory_id, file_name)?;
+    if encoding == TextEncoding::Gb18030
+        && !trusted_opt
+            .as_ref()
+            .is_some_and(|document| document.encoding == TextEncoding::Gb18030)
+    {
+        return Err(DocumentCommandError::new(
+            DocumentErrorCode::UnsupportedEncoding,
+            "GB18030 can only be preserved for a document opened as GB18030",
+        ));
+    }
     let path_for_assoc = path.clone();
     let encoding_for_assoc = encoding;
     let line_ending_for_assoc = line_ending;
@@ -3130,7 +3141,7 @@ mod tests {
 
         let dir = TestDir::new();
         let path = dir.join("notes.md");
-        std::fs::write(&path, b"# Notes\n").unwrap();
+        std::fs::write(&path, b"# \x95\x34\xB2\x35\n").unwrap();
         let store = DocumentStore::default();
 
         let opened = process_system_open_request(
@@ -3149,9 +3160,10 @@ mod tests {
             other => panic!("expected opened result, got {other:?}"),
         };
         assert_eq!(descriptor.path, path);
+        assert_eq!(descriptor.encoding, TextEncoding::Gb18030);
         assert_eq!(
             store.take_content(&descriptor.id),
-            Some(b"# Notes\n".to_vec())
+            Some("# 𠮷\n".as_bytes().to_vec())
         );
 
         assert_eq!(
@@ -3603,7 +3615,7 @@ mod tests {
 
         let dir = TestDir::new();
         std::fs::write(dir.join("first.txt"), b"first").unwrap();
-        std::fs::write(dir.join("second.md"), b"second").unwrap();
+        std::fs::write(dir.join("second.md"), b"second \x95\x34\xB2\x35\r\n").unwrap();
         let manifests = SessionManifestStore::at_path(dir.join("session.json"));
         let manifest =
             RestoreManifest::new(vec![dir.join("first.txt"), dir.join("second.md")], Some(1))
@@ -3640,7 +3652,12 @@ mod tests {
         else {
             panic!("second file must open");
         };
-        assert_eq!(store.take_content(&second.id), Some(b"second".to_vec()));
+        assert_eq!(second.encoding, TextEncoding::Gb18030);
+        assert_eq!(second.line_ending, LineEnding::Crlf);
+        assert_eq!(
+            store.take_content(&second.id),
+            Some("second 𠮷\r\n".as_bytes().to_vec())
+        );
 
         assert_eq!(
             restore_session_step(&cursor, &store, &manifests),
@@ -4249,6 +4266,74 @@ mod tests {
                 occupied_tab_id: Some("tab-other".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn inline_gb18030_save_as_requires_a_trusted_gb18030_document() {
+        use crate::document::test_support::TestDir;
+
+        const GOLDEN: &[u8] = b"\xD6\xD0\xCE\xC4\x95\x34\xB2\x35\r\n";
+        let dir = TestDir::new();
+        let store = DocumentStore::default();
+        let source = dir.join("source.txt");
+        let target = dir.join("copy.txt");
+        std::fs::write(&source, GOLDEN).unwrap();
+        let opened = document::open_document(&source).unwrap();
+        let mut headers = tauri::http::HeaderMap::new();
+        headers.insert(ENCODING_HEADER, "gb18030".parse().unwrap());
+        let encoding = parse_encoding_header(&headers).unwrap();
+        assert_eq!(
+            serde_json::to_value(encoding).unwrap(),
+            serde_json::json!("gb18030")
+        );
+        let gb_id = store.create_active(TrustedDocument {
+            path: source.clone(),
+            fingerprint: opened.descriptor.fingerprint,
+            encoding: opened.descriptor.encoding,
+            line_ending: LineEnding::Crlf,
+            ..test_trusted("/tmp/unused.txt")
+        });
+        let utf8_id = store.create_active(test_trusted("/tmp/utf8.txt"));
+        for id in [None, Some(&utf8_id), Some(&gb_id)] {
+            let grant = store
+                .establish_save_grant(id.cloned(), dir.path().to_owned(), "target".to_owned())
+                .unwrap();
+            let document_id = id.map(String::as_str);
+            tauri::async_runtime::block_on(preview_save_target_inner(
+                &store,
+                &grant.id,
+                "copy.txt",
+                document_id,
+                "tab",
+                &[],
+            ))
+            .unwrap();
+            let result = tauri::async_runtime::block_on(save_document_as_at_inner(
+                &store,
+                document_id,
+                &grant.id,
+                "copy.txt",
+                SaveTargetDecision::Create,
+                encoding,
+                LineEnding::Crlf,
+                "中文𠮷\n".to_owned(),
+            ));
+            if id == Some(&gb_id) {
+                assert_eq!(result.unwrap().encoding, TextEncoding::Gb18030);
+                assert_eq!(std::fs::read(&target).unwrap(), GOLDEN);
+                assert_eq!(
+                    document::open_document(&target).unwrap().content,
+                    "中文𠮷\r\n"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code,
+                    DocumentErrorCode::UnsupportedEncoding
+                );
+                assert!(!target.exists());
+            }
+        }
+        assert_eq!(std::fs::read(source).unwrap(), GOLDEN);
     }
 
     #[test]
@@ -5812,7 +5897,7 @@ mod tests {
             let store = DocumentStore::default();
             let path = dir.join("retry-fixed.txt");
             let id = create_active_from_file(&store, path.clone(), b"v1\n");
-            std::fs::write(&path, b"v2\n").unwrap();
+            std::fs::write(&path, b"v2 \x95\x34\xB2\x35\n").unwrap();
 
             let retry = store.retry_external_reload(&id).unwrap();
             match retry {
@@ -5820,10 +5905,11 @@ mod tests {
                     reload: ExternalReloadReady::Content { descriptor },
                 } => {
                     assert_eq!(descriptor.id, id);
+                    assert_eq!(descriptor.encoding, TextEncoding::Gb18030);
                 }
                 other => panic!("expected content retry, got {other:?}"),
             }
-            assert_eq!(store.take_content(&id), Some(b"v2\n".to_vec()));
+            assert_eq!(store.take_content(&id), Some("v2 𠮷\n".as_bytes().to_vec()));
         }
 
         #[test]

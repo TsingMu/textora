@@ -469,6 +469,87 @@ mod tests {
     }
 
     #[test]
+    fn gb18030_preserves_lf_and_crlf_across_consecutive_saves() {
+        const GOLDEN: &[u8] = b"\xD6\xD0\xCE\xC4\x95\x34\xB2\x35\x81\x30\x8B\x38";
+        let dir = TestDir::new();
+        for (name, ending, separator) in [
+            ("gb-lf.txt", LineEnding::Lf, "\n"),
+            ("gb-crlf.txt", LineEnding::Crlf, "\r\n"),
+        ] {
+            let original = [GOLDEN, separator.as_bytes()].concat();
+            let (path, _) = write_in(&dir, name, &original);
+            let opened = open_document(&path).unwrap();
+            let encoding = opened.descriptor.encoding;
+            let mut fingerprint = opened.descriptor.fingerprint;
+            assert_eq!(encoding, TextEncoding::Gb18030);
+            assert_eq!(opened.descriptor.line_ending, ending);
+            assert_eq!(opened.content, format!("中文𠮷Ā{separator}"));
+
+            for edit in ["first", "second"] {
+                let outcome = save(
+                    &path,
+                    &fingerprint,
+                    &format!("中文𠮷Ā\n{edit}\n"),
+                    encoding,
+                    ending,
+                )
+                .unwrap();
+                fingerprint = outcome.fingerprint;
+                let expected = [
+                    GOLDEN,
+                    separator.as_bytes(),
+                    edit.as_bytes(),
+                    separator.as_bytes(),
+                ]
+                .concat();
+                assert_eq!(std::fs::read(&path).unwrap(), expected);
+                let reopened = open_document(&path).unwrap();
+                assert_eq!(reopened.descriptor.encoding, encoding);
+                assert_eq!(reopened.descriptor.line_ending, ending);
+                assert_eq!(reopened.descriptor.fingerprint, fingerprint);
+                assert_eq!(
+                    reopened.content,
+                    format!("中文𠮷Ā{separator}{edit}{separator}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gb18030_rejections_leave_existing_bytes_intact() {
+        let dir = TestDir::new();
+        let original = b"\x95\x34\xB2\x35\n";
+        let (path, fingerprint) = write_in(&dir, "gb.txt", original);
+        let encoding = TextEncoding::Gb18030;
+        let write = |content| save(&path, &fingerprint, content, encoding, LineEnding::Lf);
+        assert!(matches!(
+            write("中文"),
+            Err(DocumentError::EncodingAmbiguous)
+        ));
+        assert!(matches!(
+            write("𠮷\u{E5E5}"),
+            Err(DocumentError::UnencodableContent { .. })
+        ));
+        assert!(matches!(
+            save(&path, &fingerprint, "𠮷", encoding, LineEnding::Mixed),
+            Err(DocumentError::MixedLineEndingNotChosen)
+        ));
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        let writable = permissions.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert!(matches!(write("𠮷 edit"), Err(DocumentError::ReadOnly)));
+        std::fs::set_permissions(&path, writable).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let external = b"\x95\x34\xB2\x35!";
+        std::fs::write(&path, external).unwrap();
+        assert!(matches!(write("𠮷 edit"), Err(DocumentError::SaveConflict)));
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        assert_no_temp_residue(path.parent().unwrap());
+    }
+
+    #[test]
     fn utf8_round_trip_reopens_with_same_content_encoding_and_line_ending() {
         let dir = TestDir::new();
         let (path, fingerprint) = write_in(&dir, "utf8-lf.txt", b"hello\nworld\n");

@@ -24,10 +24,7 @@ pub enum DocumentError {
     },
     /// 保存前磁盘文件缺失或与打开时指纹不一致，拒绝覆盖。
     SaveConflict,
-    /// 目标编码（当前为 GBK/CP936）的字节也合法 UTF-8：本工程的打开流程按 UTF-8 优先
-    /// 检测，重开时会丢失 GBK 编码身份，且可能得到不同内容（如「一」的 GBK 字节
-    /// `D2 BB` 会被读成 U+04BB）。核心无法在带内可靠区分二者，故拒绝保存，交由上层
-    /// 选择另存为 UTF-8 等可靠方案。
+    /// 生成的字节无法按目标编码和原内容重开，拒绝写入并允许用户另存为 UTF-8。
     EncodingAmbiguous,
 }
 
@@ -39,7 +36,7 @@ impl fmt::Display for DocumentError {
             }
             DocumentError::InvalidEncoding => write!(
                 f,
-                "input is not valid UTF-8 (with optional BOM) or strict GBK/CP936; GB18030 four-byte sequences are rejected"
+                "input is not valid UTF-8, strict GBK/CP936, or GB18030 containing a four-byte character"
             ),
             DocumentError::ChangedDuringRead => {
                 write!(f, "file changed while Textora was reading it")
@@ -64,7 +61,7 @@ impl fmt::Display for DocumentError {
             ),
             DocumentError::EncodingAmbiguous => write!(
                 f,
-                "the GBK encoding of this content is indistinguishable from UTF-8 and would not reopen as GBK; save as UTF-8 instead"
+                "the output would not reopen with the same encoding and content; save as UTF-8 instead"
             ),
         }
     }

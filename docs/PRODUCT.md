@@ -20,7 +20,7 @@ Textora 是一款 macOS 个人文本工作台，把用户在 Windows 内网工�
 - 代码文本编辑
 - Markdown 源码编辑、左右分栏预览，以及经独立规格确认后的所见即所得模式
 - Mermaid 本地编辑与预览
-- UTF-8、UTF-8 BOM 与 GBK/Windows CP936 文件
+- UTF-8、UTF-8 BOM、严格 GBK/Windows CP936 与[含四字节字符的 GB18030 文件](features/gb18030-four-byte-files.md)
 - LF、CRLF 与混合换行识别和可控转换
 - 首版处理不超过 50 MiB 的单个文件
 
@@ -37,7 +37,7 @@ Textora 是一款 macOS 个人文本工作台，把用户在 Windows 内网工�
 
 ## 非目标
 
-首版不包含 Windows 或 Linux 应用、GB18030、GB 级文件、十六进制编辑、LSP、协作或插件市场，也不以公开分发、商业化或外部用户增长为完成条件。
+首版不包含 Windows 或 Linux 应用、GB 级文件、十六进制编辑、LSP、协作或插件市场，也不以公开分发、商业化或外部用户增长为完成条件。
 
 ## 开放问题
 

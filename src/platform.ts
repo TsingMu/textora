@@ -7,7 +7,8 @@ export type HealthStatus = {
 
 export type TextEncoding =
   | { utf8: { bom: boolean } }
-  | "gbk";
+  | "gbk"
+  | "gb18030";
 
 export type LineEnding = "lf" | "crlf" | "mixed";
 
@@ -307,7 +308,7 @@ export async function saveDocument(
 }
 
 /** 保存格式选择（首次保存/另存为时取自主界面右下角设置）。 */
-export type EncodingChoice = "utf8" | "utf8-bom" | "gbk";
+export type EncodingChoice = "utf8" | "utf8-bom" | "gbk" | "gb18030";
 export type LineEndingChoice = "lf" | "crlf";
 
 export type SaveDirectoryGrant = {
@@ -396,7 +397,7 @@ export async function saveAsAt(options: {
 /** 将会话当前编码映射为格式选择的默认值。 */
 export function encodingToChoice(encoding: TextEncoding): EncodingChoice {
   if (typeof encoding === "string") {
-    return "gbk";
+    return encoding;
   }
   return encoding.utf8.bom ? "utf8-bom" : "utf8";
 }
@@ -511,13 +512,10 @@ export function isDocumentCommandError(
 }
 
 export function encodingDisplayName(encoding: TextEncoding): string {
-  if (typeof encoding === "string") {
-    return "GBK";
-  }
-  return encoding.utf8.bom ? "UTF-8 (BOM)" : "UTF-8";
+  return encodingChoiceDisplayName(encodingToChoice(encoding));
 }
 
-/** 把保存格式选择映射为面向用户的编码名称（与 `encodingDisplayName` 保持一致）。 */
+/** 把保存格式选择映射为面向用户的编码名称。 */
 export function encodingChoiceDisplayName(choice: EncodingChoice): string {
   switch (choice) {
     case "utf8":
@@ -526,6 +524,8 @@ export function encodingChoiceDisplayName(choice: EncodingChoice): string {
       return "UTF-8 (BOM)";
     case "gbk":
       return "GBK";
+    case "gb18030":
+      return "GB18030";
   }
 }
 
@@ -549,7 +549,7 @@ export function describeOpenError(code: DocumentErrorCode): string {
     case "file-too-large":
       return "This file is larger than 50 MB and cannot be opened yet.";
     case "unsupported-encoding":
-      return "This file is not valid UTF-8 or strict GBK/CP936.";
+      return "This file is not valid UTF-8, strict GBK/CP936, or GB18030 containing a four-byte character.";
     case "changed-during-read":
       return "The file changed while being read. Please try again.";
     case "read-failed":
@@ -594,7 +594,7 @@ export function describeSaveError(error: DocumentCommandError): string {
       return "Some characters cannot be represented in the file's encoding.";
     }
     case "encoding-ambiguous":
-      return "Saving as GBK would not reopen with the same encoding and content. Save as UTF-8 instead.";
+      return "The file would not reopen with the same encoding and content. Save as UTF-8 instead.";
     case "save-conflict":
       return "The file changed on disk since it was opened. Saving was refused.";
     case "save-conflict-content-changed":

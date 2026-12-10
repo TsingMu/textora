@@ -37,12 +37,12 @@ CodeMirror UTF-8 内容 → 二进制 IPC → Rust 编码/冲突检测/原子保
 - 面向特定格式的能力应与通用文件 I/O 和基础编辑职责保持边界。
 - 前端不得获得宽泛文件系统、shell、远程页面或任意网络能力。
 - 大文本内容必须使用二进制 IPC，不能序列化为 JSON 数字数组或大字符串。
-- UTF-8/GBK 检测与保存由 Rust 文档核心统一实现；无法编码时必须失败而不是替换字符。
+- 编码检测和保存由 Rust 文档核心统一处理。按 UTF-8 BOM、UTF-8、严格 CP936、含四字节字符的严格 GB18030 顺序识别。GBK 和 GB18030 写入前必须经同一检测流程验证能以目标编码无损重开。
 - Windows 来源文件兼容属于文档核心的数据兼容职责，不引入 Windows 运行时、WebView2 或跨平台 UI 验证要求。
 
 ## 文档接口
 
-- `TextEncoding`：UTF-8（含 BOM 标记）或严格 GBK/Windows CP936。
+- `TextEncoding`：UTF-8（含 BOM 标记）、严格 GBK/Windows CP936 或 GB18030。
 - `LineEnding`：LF、CRLF 或 Mixed。
 - `DocumentDescriptor`：ID、路径、显示名、字节数、编码、换行类型、文件指纹和只读状态。
 - `open_document` / `read_document_content`：建立一致快照并以二进制响应读取 Unicode 内容。

@@ -8,11 +8,12 @@ use crate::document::error::DocumentError;
 pub enum TextEncoding {
     Utf8 { bom: bool },
     Gbk,
+    Gb18030,
 }
 
 /// 按已确认顺序识别编码并解码为 Unicode 文本。
 ///
-/// 顺序：UTF-8 BOM → 严格 UTF-8 → 严格 GBK/CP936。
+/// 顺序：UTF-8 BOM → 严格 UTF-8 → 严格 GBK/CP936 → 含四字节字符的严格 GB18030。
 /// - 带 UTF-8 BOM 时按 UTF-8 处理；若 BOM 之后的字节非法，直接拒绝，不回退到 GBK。
 /// - 纯 ASCII 在严格 UTF-8 分支即命中，归为 UTF-8。
 /// - GBK 分支先按 Microsoft CP936 映射范围拒绝 GB18030 四字节、
@@ -32,12 +33,33 @@ pub fn detect_and_decode(bytes: &[u8]) -> Result<(TextEncoding, String), Documen
         return Ok((TextEncoding::Utf8 { bom: false }, text.to_owned()));
     }
 
-    validate_cp936_structure(bytes)?;
-    let (cow, had_errors) = encoding_rs::GBK.decode_without_bom_handling(bytes);
-    if had_errors {
+    if validate_cp936_structure(bytes).is_ok() {
+        if let Some(text) =
+            encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(bytes)
+        {
+            return Ok((TextEncoding::Gbk, text.into_owned()));
+        }
+    }
+
+    if !has_gb18030_four_byte_character(bytes) {
         return Err(DocumentError::InvalidEncoding);
     }
-    Ok((TextEncoding::Gbk, cow.into_owned()))
+    let text = encoding_rs::GB18030
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .ok_or(DocumentError::InvalidEncoding)?;
+    Ok((TextEncoding::Gb18030, text.into_owned()))
+}
+
+/// 查找字符边界上的四字节帧。映射范围及整个输入仍由严格解码器验证。
+fn has_gb18030_four_byte_character(mut bytes: &[u8]) -> bool {
+    loop {
+        match bytes {
+            [0x00..=0x80, rest @ ..] => bytes = rest,
+            [0x81..=0xFE, 0x40..=0x7E | 0x80..=0xFE, rest @ ..] => bytes = rest,
+            [0x81..=0xFE, b'0'..=b'9', 0x81..=0xFE, b'0'..=b'9', ..] => return true,
+            _ => return false,
+        }
+    }
 }
 
 /// 将 Unicode 文本严格编码为目标字节。
@@ -48,6 +70,7 @@ pub fn detect_and_decode(bytes: &[u8]) -> Result<(TextEncoding, String), Documen
 /// - `Gbk`：严格 CP936。遇到无法表示的字符，或字符映射到 CP936 v2.01 未定义的位置
 ///   时，返回 `UnencodableContent`，携带首个失败字符与其 UTF-8 字节偏移；编码结果若
 ///   无法由本工程按 GBK 和原内容重开，则返回 `EncodingAmbiguous`。绝不插入替代字符。
+/// - `Gb18030`：严格编码，保存前同样要求按目标编码和同一内容重开。
 pub fn encode(content: &str, encoding: TextEncoding) -> Result<Vec<u8>, DocumentError> {
     match encoding {
         TextEncoding::Utf8 { bom } => {
@@ -59,6 +82,7 @@ pub fn encode(content: &str, encoding: TextEncoding) -> Result<Vec<u8>, Document
             Ok(bytes)
         }
         TextEncoding::Gbk => encode_cp936(content),
+        TextEncoding::Gb18030 => encode_gb18030(content),
     }
 }
 
@@ -79,19 +103,38 @@ fn encode_cp936(content: &str) -> Result<Vec<u8>, DocumentError> {
     // 才能满足普通保存保持编码与内容的约束。若字节也构成合法 UTF-8（包括纯 ASCII 与
     // 空内容），重开会丢失 GBK 编码身份或得到不同内容，核心无法在带内可靠区分，故拒绝
     // 并交由上层提示另存为 UTF-8（见 D-006）。
-    if !reopens_as_same_encoding_and_content(&bytes, content) {
-        return Err(DocumentError::EncodingAmbiguous);
-    }
-
-    Ok(bytes)
+    require_lossless_reopen(bytes, content, TextEncoding::Gbk)
 }
 
-/// 编码后的字节经本工程打开流程能否仍识别为 GBK，并还原为同一内容。
-fn reopens_as_same_encoding_and_content(bytes: &[u8], expected: &str) -> bool {
-    matches!(
-        detect_and_decode(bytes),
-        Ok((TextEncoding::Gbk, ref decoded)) if decoded == expected
-    )
+fn encode_gb18030(content: &str) -> Result<Vec<u8>, DocumentError> {
+    use encoding_rs::EncoderResult;
+
+    let mut encoder = encoding_rs::GB18030.new_encoder();
+    let capacity = encoder
+        .max_buffer_length_from_utf8_without_replacement(content.len())
+        .expect("GB18030 output capacity fits for a valid Rust string");
+    let mut bytes = Vec::with_capacity(capacity);
+    let (result, read) =
+        encoder.encode_from_utf8_to_vec_without_replacement(content, &mut bytes, true);
+    match result {
+        EncoderResult::InputEmpty => require_lossless_reopen(bytes, content, TextEncoding::Gb18030),
+        EncoderResult::Unmappable(character) => Err(DocumentError::UnencodableContent {
+            character,
+            byte_offset: read - character.len_utf8(),
+        }),
+        EncoderResult::OutputFull => unreachable!("reserved the encoder's worst-case output size"),
+    }
+}
+
+fn require_lossless_reopen(
+    bytes: Vec<u8>,
+    expected: &str,
+    encoding: TextEncoding,
+) -> Result<Vec<u8>, DocumentError> {
+    match detect_and_decode(&bytes) {
+        Ok((detected, decoded)) if detected == encoding && decoded == expected => Ok(bytes),
+        _ => Err(DocumentError::EncodingAmbiguous),
+    }
 }
 
 /// 判定文本能否被严格 CP936 完整编码：`encoding_rs::GBK` 能无替换编码（`had_errors`
@@ -237,7 +280,7 @@ mod tests {
     #[test]
     fn utf8_bom_with_invalid_body_is_rejected() {
         // BOM 声明 UTF-8，但后续字节非法；不回退 GBK，直接拒绝。
-        let bytes = [0xEF, 0xBB, 0xBF, 0xC0, 0x80];
+        let bytes = [0xEF, 0xBB, 0xBF, 0x81, 0x30, 0x81, 0x30];
         assert!(matches!(
             detect_and_decode(&bytes),
             Err(DocumentError::InvalidEncoding)
@@ -279,12 +322,46 @@ mod tests {
     }
 
     #[test]
-    fn gb18030_four_byte_sequence_is_rejected() {
-        // GB18030 四字节序列 81 30 81 30 在 GBK 中非法，必须被拒绝。
-        let bytes = [0x81, 0x30, 0x81, 0x30];
+    fn gb18030_four_byte_file_round_trips_after_cp936_rejects_it() {
+        let bytes = b"\xD6\xD0\xCE\xC4\x95\x34\xB2\x35\x81\x30\x8B\x38";
+        assert!(validate_cp936_structure(bytes).is_err());
+        let (encoding, content) = detect_and_decode(bytes).unwrap();
+        assert_eq!(encoding, TextEncoding::Gb18030);
+        assert_eq!(content, "中文𠮷Ā");
+        assert_eq!(encode(&content, encoding).unwrap(), bytes);
+    }
+
+    #[test]
+    fn gb18030_requires_valid_four_byte_frame_and_valid_entire_input() {
+        let misaligned = [0xA1, 0x81, 0x30, 0x81, 0x30];
+        assert!(!has_gb18030_four_byte_character(&misaligned));
+        for bytes in [
+            &[0x81, 0x30, 0x81][..],         // truncated
+            &[0xFE, 0x39, 0xFE, 0x39],       // unmapped four-byte pointer
+            &[0x81, 0x30, 0x81, 0x30, 0xFF], // invalid suffix
+            &misaligned,
+        ] {
+            assert!(matches!(
+                detect_and_decode(bytes),
+                Err(DocumentError::InvalidEncoding)
+            ));
+        }
+    }
+
+    #[test]
+    fn gb18030_encode_rejects_reclassification_and_reports_unmappable_character() {
+        for content in ["", "ASCII", "中文"] {
+            assert!(matches!(
+                encode(content, TextEncoding::Gb18030),
+                Err(DocumentError::EncodingAmbiguous)
+            ));
+        }
+        let prefix = "中文𠮷 ";
+        let content = format!("{prefix}\u{E5E5} tail");
         assert!(matches!(
-            detect_and_decode(&bytes),
-            Err(DocumentError::InvalidEncoding)
+            encode(&content, TextEncoding::Gb18030),
+            Err(DocumentError::UnencodableContent { character: '\u{E5E5}', byte_offset })
+                if byte_offset == prefix.len()
         ));
     }
 

@@ -1295,6 +1295,50 @@ describe("App tab session", () => {
     );
   }
 
+  it("keeps GB18030 as the save format and preserves the draft after an ambiguous save", async () => {
+    const fallback = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, ...args: unknown[]) => {
+      if (cmd === "select_and_open_document") {
+        const descriptor = await fallback(cmd, ...args);
+        return { ...descriptor, encoding: "gb18030", lineEnding: "crlf" };
+      }
+      if (cmd === "read_document_content") {
+        return new TextEncoder().encode("\uFEFF中文𠮷").buffer;
+      }
+      if (cmd === "save_document") {
+        throw { code: "encoding-ambiguous", message: "cannot reopen" };
+      }
+      return fallback(cmd, ...args);
+    });
+    await act(async () => root.render(<App />));
+    const formatButton = () => container.querySelector<HTMLButtonElement>(".format-settings-summary")!;
+    await act(async () => formatButton().click());
+    expect(container.querySelector('option[value="gb18030"]')).toBeNull();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".format-settings-popover .confirm-cancel")!.click();
+    });
+    await act(async () => dispatchOpenMenu());
+    expect(formatButton().textContent).toContain("GB18030·CRLF");
+    await act(async () => dispatchSaveMenu());
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "save_document")).toBe(false);
+
+    const editor = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    expect(editor.state.doc.toString()).toBe("\uFEFF中文𠮷");
+    await act(async () => {
+      editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: "draft" } });
+    });
+    await act(async () => dispatchSaveMenu());
+    const saveCall = invokeMock.mock.calls.find(([cmd]) => cmd === "save_document");
+    expect(saveCall?.[1]).toEqual(new TextEncoder().encode("draft"));
+    expect(saveCall?.[2]).toEqual({ headers: { "textora-document-id": "doc-9" } });
+    expect(editor.state.doc.toString()).toBe("draft");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    expect(container.textContent).toContain("Save as UTF-8 instead.");
+
+    await act(async () => dispatchSaveAsMenu());
+    expect(container.querySelector(".save-as-format-summary")?.textContent).toMatch(/GB18030 ·\s+CRLF/);
+  });
+
   it.each(["Hello", "A different draft"])("keeps history and save targets separate when the draft is %s", async (draft) => {
     const fallback = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, ...args: unknown[]) => {

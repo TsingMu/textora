@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn open_document_rejects_invalid_and_gb18030_fixtures() {
+    fn open_document_rejects_invalid_and_opens_gb18030_fixture() {
         let dir = TestDir::new();
         let invalid = dir.join("invalid-encoding.bin");
         let gb18030 = dir.join("gb18030-four-byte.bin");
@@ -295,10 +295,9 @@ mod tests {
             open_document(&invalid),
             Err(DocumentError::InvalidEncoding)
         ));
-        assert!(matches!(
-            open_document(&gb18030),
-            Err(DocumentError::InvalidEncoding)
-        ));
+        let opened = open_document(&gb18030).unwrap();
+        assert_eq!(opened.descriptor.encoding, TextEncoding::Gb18030);
+        assert_eq!(opened.content, "\u{80}");
     }
 
     #[test]

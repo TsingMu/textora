@@ -131,6 +131,8 @@ import {
 } from "./mermaidPreview";
 
 const initialTabs = createInitialTabSession();
+// Rust 已处理文件 BOM。IPC 正文开头的 U+FEFF 是内容，不能再次剥除。
+const documentContentDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 // 启动恢复收尾只允许移除这个初始占位标签，且仅在仍未被用户触碰时。
 const initialPlaceholderTabId = initialTabs.tabs[0].tabId;
 
@@ -578,7 +580,7 @@ function App() {
       return;
     }
     const buffer = await readDocumentContent(documentId);
-    const content = new TextDecoder().decode(buffer);
+    const content = documentContentDecoder.decode(buffer);
     updateTabDocument(tabId, (document) =>
       document.id === documentId &&
       document.openStatus === "loading" &&
@@ -886,7 +888,7 @@ function App() {
         }
         try {
           const buffer = await readDocumentContent(step.descriptor.id);
-          const content = new TextDecoder().decode(buffer);
+          const content = documentContentDecoder.decode(buffer);
           const tabId = `tab-${nextRestoredTabNumber}`;
           nextRestoredTabNumber += 1;
           updateTabSession((current) =>
@@ -1567,7 +1569,7 @@ function App() {
       }
       const descriptor = selection.descriptor;
       const buffer = await readDocumentContent(descriptor.id);
-      const content = new TextDecoder().decode(buffer);
+      const content = documentContentDecoder.decode(buffer);
       setTabSession((current) =>
         addOpenedDocumentTab(
           updateDocumentByTabId(current, tabId, (document) =>
@@ -1617,7 +1619,7 @@ function App() {
         }
         try {
           const buffer = await readDocumentContent(result.descriptor.id);
-          const content = new TextDecoder().decode(buffer);
+          const content = documentContentDecoder.decode(buffer);
           updateTabSession((current) =>
             addOpenedDocumentTab(current, result.descriptor, content),
           );
@@ -2372,7 +2374,7 @@ function App() {
     try {
       const descriptor = await reloadFromConflict(documentId);
       const buffer = await readDocumentContent(descriptor.id);
-      const content = new TextDecoder().decode(buffer);
+      const content = documentContentDecoder.decode(buffer);
       setSession((current) => {
         if (
           current.id !== documentId ||
@@ -3364,6 +3366,9 @@ function App() {
                 <option value="utf8">UTF-8</option>
                 <option value="utf8-bom">UTF-8 (BOM)</option>
                 <option value="gbk">GBK / CP936</option>
+                {session.encoding === "gb18030" && (
+                  <option value="gb18030">GB18030</option>
+                )}
               </select>
             </label>
             <label className="save-as-field">
