@@ -12,6 +12,12 @@
 
 ## 最近完成
 
+### T12：按已保存正文判定文档修改状态
+
+- **状态**：已完成 · 2026-12-10 开始并完成
+- **TASK / RESULT**：[实施与验收计划](T12-saved-content-dirty-state/TASK.md) / [验收与复核](T12-saved-content-dirty-state/RESULT.md)
+- **结果与验证**：撤销回已保存正文后恢复 Saved，关闭前仍保护实际未保存的编辑。821 项前端测试及 macOS release 实机验收通过。
+
 ### T11：无损打开与保存 GB18030 四字节文件
 
 - **状态**：已完成 · 2026-12-10 开始并完成
@@ -23,9 +29,3 @@
 - **状态**：已完成 · 2026-12-10 开始并完成
 - **TASK / RESULT**：[实施与验收计划](T07-native-editor-menu/T07-10-tab-undo-isolation/TASK.md) / [验收与复核](T07-native-editor-menu/T07-10-tab-undo-isolation/RESULT.md)
 - **结果与验证**：隔离打开标签的源码撤销和重做历史。813 项前端、195 项 Rust 测试与 macOS release 实机复验通过，T07 已结项。
-
-### T07-09：清理旧工具栏并验收原生菜单迁移
-
-- **状态**：已完成 · 2026-12-10 开始并完成
-- **TASK / RESULT**：[实施与验收计划](T07-native-editor-menu/T07-09-integration/TASK.md) / [验收与复核](T07-native-editor-menu/T07-09-integration/RESULT.md)
-- **结果与验证**：移除旧工具栏，保留系统标题栏与健康失败提示。808 项前端、195 项 Rust 测试和实机布局验证通过。组合验收见[父任务验收](T07-native-editor-menu/RESULT.md)。

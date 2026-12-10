@@ -579,11 +579,16 @@ describe("App open flow", () => {
     expect(container.querySelector(".statusbar")?.textContent).toContain("LF");
   });
 
-  it("reloads a clean open tab when Rust reports an external content change", async () => {
+  it("reloads a tab that has undone its edit when Rust reports an external content change", async () => {
     await act(async () => root.render(<App />));
     await act(async () => {
       dispatchOpenMenu();
     });
+    const editor = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => editor.dispatch({ changes: { from: 5, insert: " draft" } }));
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    await act(async () => { expect(undo(editor)).toBe(true); });
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Saved");
 
     const baseInvoke = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args?: unknown, options?: unknown) => {
@@ -616,6 +621,11 @@ describe("App open flow", () => {
       );
     });
     expect(container.querySelector(".statusbar")?.textContent).toContain("CRLF");
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "prepare_external_conflict")).toBe(false);
+    await act(async () => editor.dispatch({ changes: { from: 0, insert: "Edit: " } }));
+    await act(async () => { expect(undo(editor)).toBe(true); });
+    expect(editor.state.doc.toString()).toBe("Changed outside\n");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Saved");
   });
 
   it("updates readonly metadata without reloading editor content", async () => {
@@ -1294,6 +1304,61 @@ describe("App tab session", () => {
       }),
     );
   }
+
+  it("tracks undo and redo against the confirmed CRLF save and closes cleanly", async () => {
+    const fallback = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, ...args: unknown[]) => {
+      if (cmd === "select_and_open_document" || cmd === "save_document") {
+        const descriptor = await fallback("select_and_open_document");
+        return { ...descriptor, encoding: { utf8: { bom: false } }, lineEnding: "crlf" };
+      }
+      if (cmd === "read_document_content") {
+        return new TextEncoder().encode("one\r\ntwo\r\n").buffer;
+      }
+      if (cmd === "close_document") return undefined;
+      return fallback(cmd, ...args);
+    });
+    await act(async () => root.render(<App />));
+    await act(async () => dispatchOpenMenu());
+    const editor = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    const assertStatus = (status: "Saved" | "Modified") => {
+      expect(container.querySelector(".statusbar")?.textContent).toContain(status);
+      expect(container.querySelector(".document-tab.is-active .dirty-dot") !== null)
+        .toBe(status === "Modified");
+      expect(tauriEventMock.editorMenu.saveAvailable).toBe(status === "Modified");
+    };
+
+    await act(async () => editor.dispatch({
+      changes: { from: 0, to: 3, insert: "ONE" },
+      selection: { anchor: 3 },
+      userEvent: "input.paste",
+    }));
+    assertStatus("Modified");
+    await act(async () => { expect(undo(editor)).toBe(true); });
+    expect(editor.state.doc.toString()).toBe("one\ntwo\n");
+    assertStatus("Saved");
+    await act(async () => dispatchSaveMenu());
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "save_document")).toBe(false);
+
+    await act(async () => { expect(redo(editor)).toBe(true); });
+    assertStatus("Modified");
+    await act(async () => dispatchSaveMenu());
+    const save = invokeMock.mock.calls.find(([cmd]) => cmd === "save_document");
+    expect(save?.[1]).toEqual(new TextEncoder().encode("ONE\ntwo\n"));
+    assertStatus("Saved");
+    await act(async () => { expect(undo(editor)).toBe(true); });
+    assertStatus("Modified");
+    await act(async () => { expect(redo(editor)).toBe(true); });
+    expect(editor.state.doc.toString()).toBe("ONE\ntwo\n");
+    assertStatus("Saved");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Close notes.txt"]')!.click();
+    });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "save_document")).toHaveLength(1);
+    expect(container.querySelector('[aria-label="Save before closing?"]')).toBeNull();
+    expect(tabTitles()).toEqual(["Untitled"]);
+  });
 
   it("keeps GB18030 as the save format and preserves the draft after an ambiguous save", async () => {
     const fallback = invokeMock.getMockImplementation()!;
@@ -2979,6 +3044,12 @@ describe("App save entry", () => {
       invokeMock.mock.calls.find((call) => call[0] === "force_overwrite"),
     ).toEqual(["force_overwrite", { id: "doc-conflict" }]);
     expect(container.querySelector(".notice-conflict")).toBeNull();
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Saved");
+    const editor = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => { expect(undo(editor)).toBe(true); });
+    expect(editor.state.doc.toString()).toBe("Hello");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    await act(async () => { expect(redo(editor)).toBe(true); });
     expect(container.querySelector(".statusbar")?.textContent).toContain("Saved");
   });
 
@@ -6035,6 +6106,45 @@ describe("App window close protection", () => {
     expect(tauriWindowMock.hide).toHaveBeenCalledOnce();
     expect(tauriWindowMock.close).not.toHaveBeenCalled();
     expect(tauriWindowMock.allowedCloseCount).toBe(0);
+  });
+
+  it.each(["the same tab", "another tab"])("keeps an edit in %s open when a close-time save completes", async (target) => {
+    const fallback = invokeMock.getMockImplementation()!;
+    let confirmSave: (() => void) | undefined;
+    invokeMock.mockImplementation(async (cmd: string, ...args: unknown[]) => {
+      if (cmd === "save_document") {
+        expect(args[0]).toEqual(new TextEncoder().encode("Hello edited"));
+        const descriptor = await fallback("select_and_open_document");
+        return new Promise((resolve) => {
+          confirmSave = () => resolve(descriptor);
+        });
+      }
+      return fallback(cmd, ...args);
+    });
+
+    await renderAndEdit();
+    await emitWindowClose();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".confirm-save")!.click();
+    });
+    expect(confirmSave).toBeDefined();
+    if (target === "another tab") {
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>(".document-tab-select")!.click();
+      });
+      expect(activeTabTitle()).toContain("Untitled");
+    }
+    const editor = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => {
+      editor.dispatch({ changes: { from: editor.state.doc.length, insert: " newer" } });
+    });
+    await act(async () => confirmSave!());
+
+    const expected = target === "the same tab" ? "Hello edited newer" : " newer";
+    expect(editor.state.doc.toString()).toBe(expected);
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    expect(container.querySelector('[aria-label="Save before closing?"]')).not.toBeNull();
+    expect(tauriWindowMock.hide).not.toHaveBeenCalled();
   });
 
   it("does not issue a delayed close authorization after saving before hiding", async () => {
@@ -10691,6 +10801,10 @@ describe("App first-save file name", () => {
     await setPanelFileName(firstName, "original.txt");
     await clickPanelButton(".confirm-save");
     await vi.waitFor(() => expect(container.querySelector(".document-tab-title")?.textContent).toBe("original.txt"));
+    await act(async () => { expect(undo(view)).toBe(true); });
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
+    await act(async () => { expect(redo(view)).toBe(true); });
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Saved");
 
     await act(async () => dispatchSaveAsMenu());
     const copyName = await vi.waitFor(() => {
@@ -10703,8 +10817,10 @@ describe("App first-save file name", () => {
     await vi.waitFor(() => expect(container.querySelector(".document-tab-title")?.textContent).toBe("copy.txt"));
     await act(async () => { expect(undo(view)).toBe(true); });
     expect(view.state.doc.toString()).toBe("");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Modified");
     await act(async () => { expect(redo(view)).toBe(true); });
     expect(view.state.doc.toString()).toBe("draft");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Saved");
   });
 
   it("enables the folder action after first save and invalidates an open menu during Save As", async () => {

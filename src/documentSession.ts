@@ -19,6 +19,7 @@ export type DocumentSession = {
   path: string | null;
   displayName: string;
   content: string;
+  savedContent: string | null;
   encoding: TextEncoding;
   lineEnding: LineEnding;
   readOnly: boolean;
@@ -27,6 +28,7 @@ export type DocumentSession = {
   openErrorCode: DocumentErrorCode | null;
   saveStatus: SaveStatus;
   saveError: DocumentCommandError | null;
+  conflictSnapshot: string | null;
 };
 
 export function createNewDocument(id = "untitled-1"): DocumentSession {
@@ -35,6 +37,7 @@ export function createNewDocument(id = "untitled-1"): DocumentSession {
     path: null,
     displayName: "Untitled",
     content: "",
+    savedContent: null,
     encoding: { utf8: { bom: false } },
     lineEnding: "lf",
     readOnly: false,
@@ -43,6 +46,7 @@ export function createNewDocument(id = "untitled-1"): DocumentSession {
     openErrorCode: null,
     saveStatus: "idle",
     saveError: null,
+    conflictSnapshot: null,
   };
 }
 
@@ -53,7 +57,15 @@ export function updateDocumentContent(
   if (content === document.content) {
     return document;
   }
-  return { ...document, content, isDirty: true };
+  return {
+    ...document,
+    content,
+    isDirty: document.savedContent === null || logicalText(content) !== document.savedContent,
+  };
+}
+
+function logicalText(content: string): string {
+  return content.replace(/\r\n?/g, "\n");
 }
 
 /// 已在打开流程中时不再触发新流程，避免重复读取。
@@ -95,6 +107,7 @@ export function commitOpenedDocument(
     path: descriptor.path,
     displayName: descriptor.displayName,
     content,
+    savedContent: logicalText(content),
     encoding: descriptor.encoding,
     lineEnding: descriptor.lineEnding,
     readOnly: descriptor.readOnly,
@@ -103,6 +116,7 @@ export function commitOpenedDocument(
     openErrorCode: null,
     saveStatus: "idle",
     saveError: null,
+    conflictSnapshot: null,
   };
 }
 
@@ -159,46 +173,51 @@ export function requestExternalConflict(
 export function failSave(
   document: DocumentSession,
   error: DocumentCommandError,
-): DocumentSession {
-  return { ...document, saveStatus: "error", saveError: error };
-}
-
-export function cancelSave(document: DocumentSession): DocumentSession {
-  return { ...document, saveStatus: "idle", saveError: null };
-}
-
-/// 保存成功：清除未保存标记与保存状态。内容保持为用户当前所见（与提交一致）。
-export function commitSavedDocument(
-  document: DocumentSession,
-  descriptor: DocumentDescriptor,
+  submittedContent?: string,
 ): DocumentSession {
   return {
     ...document,
-    isDirty: false,
-    saveStatus: "idle",
-    saveError: null,
+    saveStatus: "error",
+    saveError: error,
+    conflictSnapshot: error.code === "save-conflict-content-changed"
+      ? submittedContent ?? null
+      : null,
+  };
+}
+
+export function cancelSave(document: DocumentSession): DocumentSession {
+  return { ...document, saveStatus: "idle", saveError: null, conflictSnapshot: null };
+}
+
+/// 以实际提交的正文推进保存基准，保留当前编辑。
+export function commitSavedDocument(
+  document: DocumentSession,
+  descriptor: DocumentDescriptor,
+  submittedContent: string,
+): DocumentSession {
+  const savedContent = logicalText(submittedContent);
+  return {
+    ...cancelSave(document),
+    savedContent,
+    isDirty: document.content !== submittedContent && logicalText(document.content) !== savedContent,
     readOnly: descriptor.readOnly,
   };
 }
 
-/// 首次保存 / 另存为成功：关联到新目标（id/路径/显示名/编码/换行/只读），清除未保存
-/// 与保存状态。内容保持为用户当前所见（即刚写入的完整快照）。
+/// 首次保存 / 另存为成功时关联新目标，并用该次写入内容推进基准。
 export function commitSavedAs(
   document: DocumentSession,
   descriptor: DocumentDescriptor,
+  submittedContent: string,
 ): DocumentSession {
   return {
-    ...document,
+    ...commitSavedDocument(document, descriptor, submittedContent),
     id: descriptor.id,
     path: descriptor.path,
     displayName: descriptor.displayName,
     encoding: descriptor.encoding,
     lineEnding: descriptor.lineEnding,
-    readOnly: descriptor.readOnly,
-    isDirty: false,
     openStatus: "idle",
     openErrorCode: null,
-    saveStatus: "idle",
-    saveError: null,
   };
 }

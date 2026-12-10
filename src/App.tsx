@@ -733,10 +733,11 @@ function App() {
               return document;
             }
             return established
-              ? failSave(document, {
-                  code: "save-conflict-content-changed",
-                  message: "file changed on disk",
-                })
+              ? failSave(
+                  document,
+                  { code: "save-conflict-content-changed", message: "file changed on disk" },
+                  snapshot,
+                )
               : cancelSave(document);
           });
         })
@@ -1253,6 +1254,32 @@ function App() {
     await executeAuthorizedClose(intent.kind, [...allCompleted, active.id], intent.active.tabId);
   }
 
+  async function finishSavedCloseIntent(intent: CloseIntent, documentId: string) {
+    if (closeIntentRef.current !== intent) return;
+    const state = tabSessionRef.current;
+    const tab = state.tabs.find(
+      (item) => item.tabId === intent.active.tabId && item.document.id === documentId,
+    );
+    if (tab === undefined || tab.document.saveStatus !== "idle") return;
+    const dirtyItems = dirtyCloseItems(state);
+    const currentDraft = dirtyItems.find((item) => item.tabId === tab.tabId);
+    const pending = intent.kind === "tab"
+      ? []
+      : dirtyItems.filter((item) => item.tabId !== tab.tabId);
+    if (currentDraft !== undefined) {
+      closeIntentRef.current = {
+        ...intent,
+        active: currentDraft,
+        pending,
+      };
+      updateTabSession((current) => switchActiveTab(current, tab.tabId));
+      closeConfirmPendingRef.current = true;
+      setCloseConfirmPending(true);
+      return;
+    }
+    await finishCloseIntent({ ...intent, pending }, [intent.active.documentId, documentId]);
+  }
+
   async function executeAuthorizedClose(
     kind: CloseKind,
     validDocumentIds: readonly string[],
@@ -1307,11 +1334,25 @@ function App() {
     const current = sessionRef.current;
 
     if (current.path !== null && !current.readOnly) {
+      const updateTarget = (update: (document: DocumentSession) => DocumentSession) => {
+        updateTabDocument(activeIntent.tabId, (document) =>
+          document.id === activeIntent.documentId &&
+          document.path === current.path
+            ? update(document)
+            : document,
+        );
+      };
       setSession((s) => ({ ...s, saveStatus: "saving", saveError: null }));
       try {
         const descriptor = await saveDocument(activeIntent.documentId, activeIntent.content);
-        setSession((s) => commitSavedDocument(s, descriptor));
-        await finishCloseIntent(intent, [activeIntent.documentId]);
+        flushSync(() => {
+          updateTarget((document) =>
+            document.saveStatus === "saving"
+              ? commitSavedDocument(document, descriptor, activeIntent.content)
+              : document,
+          );
+        });
+        await finishSavedCloseIntent(intent, activeIntent.documentId);
       } catch (err) {
         clearCloseIntent();
         const error: DocumentCommandError = isDocumentCommandError(err)
@@ -1319,7 +1360,7 @@ function App() {
           : { code: "save-failed", message: "save request failed" };
         if (error.code === "save-conflict-content-changed") {
           setConflictOperation({ status: "idle", errorMessage: null });
-          setSession((s) => failSave(s, error));
+          updateTarget((document) => failSave(document, error, activeIntent.content));
           return;
         }
         if (error.code === "save-conflict-target-missing") {
@@ -1331,7 +1372,7 @@ function App() {
           );
           return;
         }
-        setSession((s) => failSave(s, error));
+        updateTarget((document) => failSave(document, error));
       }
     } else {
       void openSaveAsPanel();
@@ -1405,9 +1446,11 @@ function App() {
         ? {
             ...current,
             path: null,
+            savedContent: null,
             isDirty: true,
             saveStatus: "idle",
             saveError: null,
+            conflictSnapshot: null,
           }
         : current,
     );
@@ -1646,8 +1689,8 @@ function App() {
       const descriptor = await saveDocument(id, content);
       setConflictOperation({ status: "idle", errorMessage: null });
       updateTabDocument(tabId, (current) => {
-        if (current.id !== id) return current;
-        return commitSavedDocument(current, descriptor);
+        if (current.id !== id || current.saveStatus !== "saving") return current;
+        return commitSavedDocument(current, descriptor, content);
       });
     } catch (err) {
       const error: DocumentCommandError = isDocumentCommandError(err)
@@ -1662,8 +1705,8 @@ function App() {
         return;
       }
       updateTabDocument(tabId, (current) => {
-        if (current.id !== id) return current;
-        return failSave(current, error);
+        if (current.id !== id || current.saveStatus !== "saving") return current;
+        return failSave(current, error, content);
       });
     }
   }
@@ -1827,15 +1870,21 @@ function App() {
       });
       firstSaveMenuTargetRef.current = null;
       setSaveAsPanel((value) => ({ ...value, open: false, status: "idle" }));
-      updateTarget((value) => commitSavedAs(value, descriptor));
+      const commit = () => updateTarget((value) =>
+        value.saveStatus === "saving"
+          ? commitSavedAs(value, descriptor, current.content)
+          : value,
+      );
+      if (closeIntent === null) {
+        commit();
+      } else {
+        flushSync(commit);
+      }
       // 首次保存成功：清除该标签的临时语法模式，此后语言、高亮与原生菜单按实际路径
       // 识别；取消、冲突等待或失败路径不会走到这里，临时选择保持不变。
       setTabSession((state) => clearTabSyntaxMode(state, tabId));
       if (closeIntent !== null) {
-        await finishCloseIntent(closeIntent, [
-          closeIntent.active.documentId,
-          descriptor.id,
-        ]);
+        await finishSavedCloseIntent(closeIntent, descriptor.id);
       }
     } catch (err) {
       clearCloseIntent();
@@ -1867,7 +1916,7 @@ function App() {
       if (error.code === "save-conflict-content-changed") {
         setSaveAsPanel((value) => ({ ...value, open: false, status: "idle" }));
         setConflictOperation({ status: "idle", errorMessage: null });
-        updateTarget((value) => failSave(value, error));
+        updateTarget((value) => failSave(value, error, current.content));
         return;
       }
       if (error.code === "save-conflict-target-missing") {
@@ -2424,21 +2473,24 @@ function App() {
   }
 
   async function handleConflictOverwrite() {
-    if (!conflictPending || conflictOperation.status !== "idle") {
+    const snapshot = session.conflictSnapshot;
+    if (!conflictPending || conflictOperation.status !== "idle" || snapshot === null) {
       return;
     }
     const documentId = session.id;
+    const tabId = tabSession.activeTabId;
     setConflictOperation({ status: "overwriting", errorMessage: null });
     try {
       const descriptor = await forceOverwrite(documentId);
-      setSession((current) => {
+      updateTabDocument(tabId, (current) => {
         if (
           current.id !== documentId ||
-          current.saveError?.code !== "save-conflict-content-changed"
+          current.saveError?.code !== "save-conflict-content-changed" ||
+          current.conflictSnapshot !== snapshot
         ) {
           return current;
         }
-        return commitSavedDocument(current, descriptor);
+        return commitSavedDocument(current, descriptor, snapshot);
       });
       setConflictOperation({ status: "idle", errorMessage: null });
     } catch (err) {

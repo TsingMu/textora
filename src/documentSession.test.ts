@@ -47,6 +47,7 @@ describe("document session", () => {
       path: null,
       displayName: "Untitled",
       content: "",
+      savedContent: null,
       encoding: { utf8: { bom: false } },
       lineEnding: "lf",
       readOnly: false,
@@ -55,6 +56,7 @@ describe("document session", () => {
       openErrorCode: null,
       saveStatus: "idle",
       saveError: null,
+      conflictSnapshot: null,
     });
   });
 
@@ -66,6 +68,26 @@ describe("document session", () => {
       content: "Hello",
       isDirty: true,
     });
+    expect(updateDocumentContent(updateDocumentContent(document, "Hello"), "").isDirty).toBe(true);
+  });
+
+  it.each([
+    ["a\nb\nc\n", "lf"],
+    ["a\r\nb\r\nc\r\n", "crlf"],
+    ["a\r\nb\rc\n", "mixed"],
+  ] as const)("compares the logical text of a %s file without ignoring whitespace", (original, lineEnding) => {
+    const opened = commitOpenedDocument(
+      createNewDocument(),
+      { ...sampleDescriptor, lineEnding, readOnly: false },
+      original,
+    );
+    expect(opened.content).toBe(original);
+    const dirty = updateDocumentContent(opened, "a\nb\nc");
+    expect(dirty.isDirty).toBe(true);
+    const restored = updateDocumentContent(dirty, "a\nb\nc\n");
+    expect(restored.isDirty).toBe(false);
+    expect(requestSave(restored)).toBe(restored);
+    expect(updateDocumentContent(restored, "a\nb\nc \n").isDirty).toBe(true);
   });
 
   it("locks only an opened dirty document while external conflict is established", () => {
@@ -171,11 +193,22 @@ describe("save flow state machine", () => {
 
   it("commitSavedDocument clears dirty and save state without changing content", () => {
     const dirty = openedDirty();
-    const committed = commitSavedDocument(dirty, { ...sampleDescriptor, readOnly: false });
+    const committed = commitSavedDocument(dirty, { ...sampleDescriptor, readOnly: false }, "edited");
     expect(committed.isDirty).toBe(false);
     expect(committed.saveStatus).toBe("idle");
     expect(committed.saveError).toBeNull();
     expect(committed.content).toBe("edited");
+    const undone = updateDocumentContent(committed, "initial");
+    expect(undone.isDirty).toBe(true);
+    expect(updateDocumentContent(undone, "edited").isDirty).toBe(false);
+  });
+
+  it("records the submitted save snapshot and keeps a newer edit dirty", () => {
+    const document = updateDocumentContent(openedDirty(), "newer draft");
+    const saved = commitSavedDocument(document, sampleDescriptor, "edited\r\n");
+    expect(saved.content).toBe("newer draft");
+    expect(saved.isDirty).toBe(true);
+    expect(updateDocumentContent(saved, "edited\n").isDirty).toBe(false);
   });
 
   it("failSave records the error and keeps content and dirty state", () => {
@@ -184,6 +217,7 @@ describe("save flow state machine", () => {
     expect(failed.saveError).toEqual(saveConflictError);
     expect(failed.isDirty).toBe(true);
     expect(failed.content).toBe("edited");
+    expect(updateDocumentContent(failed, "initial").isDirty).toBe(false);
   });
 
   it("cancelSave returns to idle while preserving content", () => {
@@ -192,6 +226,7 @@ describe("save flow state machine", () => {
     expect(cancelled.saveStatus).toBe("idle");
     expect(cancelled.saveError).toBeNull();
     expect(cancelled.isDirty).toBe(true);
+    expect(updateDocumentContent(cancelled, "initial").isDirty).toBe(false);
   });
 
   it("isBusy is true during open loading, awaiting confirm, and saving", () => {
@@ -221,7 +256,7 @@ describe("save flow state machine", () => {
       fingerprint: { sizeBytes: 6, sha256: "ff" },
       readOnly: false,
     };
-    const committed = commitSavedAs(dirty, savedAsDescriptor);
+    const committed = commitSavedAs(dirty, savedAsDescriptor, "edited");
 
     expect(committed).toMatchObject({
       id: "doc-new",
@@ -236,6 +271,11 @@ describe("save flow state machine", () => {
     });
     // 内容保持为用户当前所见。
     expect(committed.content).toBe("edited");
+    expect(updateDocumentContent(committed, "initial").isDirty).toBe(true);
+    const newer = commitSavedAs(updateDocumentContent(dirty, "newer"), savedAsDescriptor, "edited");
+    expect(newer.content).toBe("newer");
+    expect(newer.isDirty).toBe(true);
+    expect(updateDocumentContent(newer, "edited").isDirty).toBe(false);
   });
 
   it("failSave preserves content and dirty marker with the full error envelope", () => {
