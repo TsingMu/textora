@@ -3,7 +3,6 @@ import { flushSync } from "react-dom";
 import "./App.css";
 import { prepareMarkdownExport, markdownExportFileName, mountMarkdownPrintSnapshot } from "./markdownExport";
 import { exportMarkdownPdf, exportMarkdownDocx } from "./platform";
-import appIconUrl from "../icon.png";
 import type { CloseRequestedEvent } from "@tauri-apps/api/window";
 import {
   cancelOpen,
@@ -21,7 +20,7 @@ import {
   updateDocumentContent,
   type DocumentSession,
 } from "./documentSession";
-import { Editor, type ColumnSequenceTarget, type EditorHandle, type FenceFormatMenuTarget } from "./Editor";
+import { Editor, type ColumnSequenceTarget, type EditorHandle, type FenceFormatMenuTarget, type SourceEditorSnapshot } from "./Editor";
 import type { FenceFormatFailure } from "./fenceFormatting";
 import { MarkdownWysiwygEditor } from "./MarkdownWysiwygEditor";
 import { ContextMenu, type ContextMenuAnchor } from "./ContextMenu";
@@ -97,7 +96,6 @@ import {
   WORD_WRAP_CHANGED_EVENT,
   COLUMN_RULER_CHANGED_EVENT,
   type EncodingChoice,
-  type HealthStatus,
   type KnownDocumentPath,
   type LineEndingChoice,
   type SaveDirectoryGrant,
@@ -320,7 +318,6 @@ function App() {
     activeTab !== undefined && activeTab.document.path === null
       ? activeTab.syntaxMode
       : null;
-  const [health, setHealth] = useState<HealthStatus | null>(null);
   const [backendUnavailable, setBackendUnavailable] = useState(false);
   const [conflictOperation, setConflictOperation] = useState<{
     status: ConflictOperationStatus;
@@ -418,6 +415,7 @@ function App() {
   const closeConfirmPendingRef = useRef(false);
   const closeIntentRef = useRef<CloseIntent | null>(null);
   const editorRef = useRef<EditorHandle>(null);
+  const sourceEditorSnapshots = useRef(new Map<string, SourceEditorSnapshot>());
   const [columnSequenceTarget, setColumnSequenceTarget] = useState<ColumnSequenceTarget | null>(null);
   // 格式化异步等待期间保持 true：防止重复触发；派发前校验闭包读取其快照判断锁定状态。
   const formatInFlightRef = useRef(false);
@@ -836,13 +834,9 @@ function App() {
   useEffect(() => {
     let active = true;
 
-    checkBackendHealth()
-      .then((status) => {
-        if (active) setHealth(status);
-      })
-      .catch(() => {
-        if (active) setBackendUnavailable(true);
-      });
+    checkBackendHealth().catch(() => {
+      if (active) setBackendUnavailable(true);
+    });
 
     return () => {
       active = false;
@@ -2652,6 +2646,15 @@ function App() {
   );
   const menuWysiwygChecked = menuWysiwygAvailable && markdownWysiwygOpen;
   const columnSequenceScope = JSON.stringify([menuTabId, menuDocumentId]);
+  useEffect(() => {
+    // The editor can store its final snapshot in passive unmount cleanup.
+    const snapshots = sourceEditorSnapshots.current;
+    if (snapshots.size === 0) return;
+    const openTabs = new Set(tabSession.tabs.map(({ tabId }) => tabId));
+    for (const tabId of snapshots.keys()) {
+      if (!openTabs.has(tabId)) snapshots.delete(tabId);
+    }
+  }, [tabSession.tabs]);
   const menuColumnSequenceTarget =
     !busy && !session.readOnly && !menuWysiwygChecked &&
     columnSequenceTarget?.scope === columnSequenceScope
@@ -2947,27 +2950,6 @@ function App() {
 
   return (
     <main className="app-shell">
-      <header className="titlebar" data-tauri-drag-region>
-        <div className="toolbar">
-          <div className="brand" data-tauri-drag-region>
-            <span className="brand-mark" aria-hidden="true">
-              <img src={appIconUrl} alt="" className="brand-mark-image" />
-            </span>
-            <span>Textora</span>
-          </div>
-        </div>
-        <div className="backend-state" aria-live="polite">
-          <span
-            className={`status-dot ${backendUnavailable ? "is-error" : ""}`}
-          />
-          {backendUnavailable
-            ? "Document core unavailable"
-            : health
-              ? `${health.service} v${health.version}`
-              : "Connecting document core"}
-        </div>
-      </header>
-
       <section className="workspace" aria-label="Document workspace">
         <div className="tab-strip">
           {tabSession.tabs.map((tab) => (
@@ -3090,6 +3072,7 @@ function App() {
             <div className="editor-source-pane">
               <Editor
                 ref={editorRef}
+                sourceSession={{ tabId: menuTabId, snapshots: sourceEditorSnapshots.current }}
                 content={session.content}
                 disabled={editorLocked}
                 language={activeLanguage}
@@ -3134,6 +3117,18 @@ function App() {
                 dangerouslySetInnerHTML={{ __html: mermaidPreview.html }}
               />
             </aside>
+          )}
+          {backendUnavailable && (
+            <div className="notice notice-error" role="alert">
+              <span>Document core unavailable</span>
+              <button
+                type="button"
+                className="notice-dismiss"
+                onClick={() => setBackendUnavailable(false)}
+              >
+                Dismiss
+              </button>
+            </div>
           )}
           {exportNotice !== null && (
             <div className="notice notice-export" role="status"><span>{exportNotice}</span>

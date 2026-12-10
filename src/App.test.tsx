@@ -3,7 +3,7 @@
 import { act } from "react";
 import * as wysiwygEditorModule from "./MarkdownWysiwygEditor";
 import { createRoot } from "react-dom/client";
-import { undo } from "@codemirror/commands";
+import { redo, undo } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -454,6 +454,78 @@ function resetTauriWindowMock() {
   };
   tauriEventMock.unlisten.mockReset();
 }
+
+describe("App workspace shell", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  beforeEach(() => {
+    (
+      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT = true;
+    invokeMock.mockReset();
+    prettierGate.reset();
+    resetTauriWindowMock();
+    setupInvoke();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    prettierGate.reset();
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  function coreNotice() {
+    return [...container.querySelectorAll(".editor-panel > .notice")].find((element) =>
+      element.textContent?.includes("Document core unavailable"),
+    ) ?? null;
+  }
+
+  it("fills the window with the workspace alone and drops the legacy toolbar row", async () => {
+    await act(async () => {
+      root.render(<App />);
+    });
+
+    const shell = container.querySelector(".app-shell");
+    expect(shell).not.toBeNull();
+    expect(shell?.children).toHaveLength(1);
+    expect(shell?.firstElementChild).toBe(container.querySelector(".workspace"));
+    expect(container.querySelector(".titlebar, .toolbar, .brand, .backend-state, .status-dot")).toBeNull();
+    expect(container.querySelector(".workspace > .tab-strip")).not.toBeNull();
+    expect(container.querySelector(".workspace > .statusbar")).not.toBeNull();
+
+    // 健康检查成功：不再显示服务版本、连接状态或错误通知。
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(invokeMock.mock.calls.map((call) => call[0])).toContain("health_check");
+    expect(container.textContent).not.toContain("document-core");
+    expect(container.textContent).not.toContain("Connecting document core");
+    expect(container.querySelector(".notice-error")).toBeNull();
+  });
+
+  it("reports a failed startup health check as a dismissible workspace notice", async () => {
+    const backend = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation((cmd: string, ...args: unknown[]) =>
+      cmd === "health_check" ? Promise.reject(new Error("core down")) : backend?.(cmd, ...args));
+    await act(async () => {
+      root.render(<App />);
+    });
+
+    await vi.waitFor(() => expect(coreNotice()).not.toBeNull());
+    expect(coreNotice()?.getAttribute("role")).toBe("alert");
+    expect(coreNotice()?.querySelector(".notice-dismiss")).not.toBeNull();
+    expect(container.querySelector(".tab-strip")).not.toBeNull();
+
+    await act(async () => {
+      coreNotice()?.querySelector<HTMLButtonElement>(".notice-dismiss")?.click();
+    });
+    expect(coreNotice()).toBeNull();
+  });
+});
 
 describe("App open flow", () => {
   let container: HTMLDivElement;
@@ -1222,6 +1294,73 @@ describe("App tab session", () => {
       }),
     );
   }
+
+  it.each(["Hello", "A different draft"])("keeps history and save targets separate when the draft is %s", async (draft) => {
+    const fallback = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, ...args: unknown[]) => {
+      if (cmd === "close_document") return undefined;
+      if (cmd === "save_document") return fallback("select_and_open_document");
+      return fallback(cmd, ...args);
+    });
+    await act(async () => root.render(<App />));
+    const view = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    const switchTo = async (name: string) => {
+      const tab = [...container.querySelectorAll<HTMLButtonElement>(".document-tab-select")]
+        .find((button) => button.textContent === name);
+      expect(tab).toBeDefined();
+      await act(async () => tab!.click());
+      expect(EditorView.findFromDOM(container.querySelector(".cm-editor")!)).toBe(view);
+    };
+    const openNotes = async () => {
+      await act(async () => dispatchOpenMenu());
+      await vi.waitFor(() => expect(container.querySelector(".document-tab.is-active")?.textContent).toContain("notes.txt"));
+    };
+    const checkHistoryEmpty = async () => {
+      await act(async () => {
+        expect(undo(view)).toBe(false);
+        expect(redo(view)).toBe(false);
+      });
+    };
+
+    await act(async () => view.dispatch({ changes: { from: 0, insert: draft }, userEvent: "input.type" }));
+    await openNotes();
+    await checkHistoryEmpty();
+    expect(view.state.doc.toString()).toBe("Hello");
+    expect(container.querySelector(".statusbar")?.textContent).toContain("Saved");
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "save_document")).toBe(false);
+
+    await switchTo("Untitled");
+    await act(async () => { expect(undo(view)).toBe(true); });
+    await switchTo("notes.txt");
+    await checkHistoryEmpty();
+    await switchTo("Untitled");
+    await act(async () => { expect(redo(view)).toBe(true); });
+    expect(view.state.doc.toString()).toBe(draft);
+    await switchTo("notes.txt");
+
+    await act(async () => view.dispatch({ changes: { from: 5, insert: " B" }, userEvent: "input.type" }));
+    await act(async () => { expect(undo(view)).toBe(true); });
+    await switchTo("Untitled");
+    expect(view.state.doc.toString()).toBe(draft);
+    await act(async () => { expect(undo(view)).toBe(true); });
+    expect(view.state.doc.toString()).toBe("");
+    await switchTo("notes.txt");
+    expect(view.state.doc.toString()).toBe("Hello");
+    await act(async () => { expect(redo(view)).toBe(true); });
+    expect(view.state.doc.toString()).toBe("Hello B");
+    await act(async () => dispatchSaveMenu());
+    const save = invokeMock.mock.calls.find(([cmd]) => cmd === "save_document")!;
+    expect(save[2].headers["textora-document-id"]).toBe("doc-9");
+    expect(new TextDecoder().decode(save[1])).toBe("Hello B");
+
+    await switchTo("Untitled");
+    await act(async () => { expect(redo(view)).toBe(true); });
+    expect(view.state.doc.toString()).toBe(draft);
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Close notes.txt"]')!.click());
+    await openNotes();
+    expect(view.state.doc.toString()).toBe("Hello");
+    await checkHistoryEmpty();
+  });
 
   it("creates numbered Untitled tabs and keeps edits isolated when switching", async () => {
     await act(async () => {
@@ -9593,9 +9732,9 @@ describe("App syntax mode menu", () => {
     invokeMock.mockImplementation((cmd: string, ...args: unknown[]) => cmd === `export_markdown_${format}` ? pending : backend?.(cmd, ...args));
     await act(async () => root.render(<App />));
     await vi.waitFor(() => expect(tauriEventMock.editorMenu.openAvailable).toBe(true));
-    // 工具栏不再提供导出控件；未保存标签只有在 Syntax 选为 Markdown 后才启用原生入口。
+    // 工具栏已整体移除；未保存标签只有在 Syntax 选为 Markdown 后才启用原生入口。
     expect(container.querySelector(".markdown-export-select")).toBeNull();
-    expect(container.querySelector(".titlebar select")).toBeNull();
+    expect(container.querySelector("select")).toBeNull();
     expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
     await emitSyntaxMode("markdown");
     expect(tauriEventMock.editorMenu.exportAvailable).toBe(true);
@@ -10077,10 +10216,10 @@ describe("App markdown export menu", () => {
     mockBackend(notes, locked);
     await act(async () => root.render(<App />));
     await vi.waitFor(() => expect(tauriEventMock.editorMenu.openAvailable).toBe(true));
-    // 新建 Untitled 默认 Plain Text：原生入口禁用，工具栏不再有导出控件。
+    // 新建 Untitled 默认 Plain Text：原生入口禁用，工具栏已整体移除，没有导出控件。
     expect(tauriEventMock.editorMenu.exportAvailable).toBe(false);
     expect(container.querySelector(".markdown-export-select")).toBeNull();
-    expect(container.querySelector(".titlebar select")).toBeNull();
+    expect(container.querySelector("select")).toBeNull();
 
     await openThroughSystemQueue(notes);
     await vi.waitFor(() => expect(activeTabName()).toBe("notes.md"));
@@ -10498,6 +10637,31 @@ describe("App first-save file name", () => {
         ],
     );
   }
+
+  it("keeps the same editing history after first save and Save As", async () => {
+    mockFirstSaveBackend();
+    await act(async () => root.render(<App />));
+    const view = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => view.dispatch({ changes: { from: 0, insert: "draft" }, userEvent: "input.type" }));
+    const firstName = await openFirstSavePanel();
+    await setPanelFileName(firstName, "original.txt");
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => expect(container.querySelector(".document-tab-title")?.textContent).toBe("original.txt"));
+
+    await act(async () => dispatchSaveAsMenu());
+    const copyName = await vi.waitFor(() => {
+      const field = container.querySelector<HTMLInputElement>('.save-as-dialog input[type="text"]');
+      expect(field?.disabled).toBe(false);
+      return field;
+    });
+    await setPanelFileName(copyName, "copy.txt");
+    await clickPanelButton(".confirm-save");
+    await vi.waitFor(() => expect(container.querySelector(".document-tab-title")?.textContent).toBe("copy.txt"));
+    await act(async () => { expect(undo(view)).toBe(true); });
+    expect(view.state.doc.toString()).toBe("");
+    await act(async () => { expect(redo(view)).toBe(true); });
+    expect(view.state.doc.toString()).toBe("draft");
+  });
 
   it("enables the folder action after first save and invalidates an open menu during Save As", async () => {
     mockFirstSaveBackend({

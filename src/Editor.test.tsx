@@ -7,8 +7,8 @@ import { tags } from "@lezer/highlight";
 import { startCompletion, currentCompletions } from "@codemirror/autocomplete";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { undo } from "@codemirror/commands";
-import { Editor, textoraSyntaxHighlightStyle } from "./Editor";
+import { redo, undo } from "@codemirror/commands";
+import { Editor, textoraSyntaxHighlightStyle, type SourceEditorSnapshot } from "./Editor";
 
 // jsdom 不实现 Range 几何。CodeMirror 以 requestAnimationFrame 调度文本测量，
 // 缺失的 getClientRects 会在断言或卸载之后以非确定性未处理错误浮出。
@@ -105,6 +105,35 @@ describe("Editor", () => {
     expect(container.querySelector(".cm-content")).toBe(editable);
     expect(document.activeElement).toBe(editable);
     expect(container.querySelector(".cm-line")?.textContent).toBe("a");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each(["active", "background"])("discards incompatible history when the %s document is replaced", async (location) => {
+    const snapshots = new Map<string, SourceEditorSnapshot>();
+    const onChange = vi.fn();
+    const render = async (tabId: string, content: string) => {
+      await act(async () => root.render(<Editor
+        content={content}
+        language="plain-text"
+        onChange={onChange}
+        sourceSession={{ tabId, snapshots }}
+      />));
+    };
+    await render("a", "original");
+    const view = EditorView.findFromDOM(container.querySelector(".cm-editor")!)!;
+    await act(async () => view.dispatch({ changes: { from: 8, insert: " edit" }, userEvent: "input.type" }));
+    await render("a", "original edit");
+    await act(async () => { expect(undo(view)).toBe(true); });
+    await render("a", "original");
+    if (location === "background") await render("b", "other");
+    onChange.mockClear();
+    await render("a", "external version");
+    expect(EditorView.findFromDOM(container.querySelector(".cm-editor")!)).toBe(view);
+    await act(async () => {
+      expect(redo(view)).toBe(false);
+      expect(undo(view)).toBe(false);
+    });
+    expect(view.state.doc.toString()).toBe("external version");
     expect(onChange).not.toHaveBeenCalled();
   });
 

@@ -4,8 +4,10 @@ import {
   EditorSelection,
   EditorState,
   Prec,
+  Transaction,
   type ChangeSpec,
   type Extension,
+  type Text,
   type TransactionSpec,
 } from "@codemirror/state";
 import {
@@ -19,7 +21,7 @@ import {
   type ViewUpdate,
   ViewPlugin,
 } from "@codemirror/view";
-import { defaultKeymap, historyKeymap, isolateHistory } from "@codemirror/commands";
+import { defaultKeymap, historyField, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { acceptCompletion, closeCompletion } from "@codemirror/autocomplete";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -54,11 +56,19 @@ export type FenceFormatMenuTarget = {
   token: symbol;
 };
 
+export type SourceEditorSnapshot = {
+  doc: Text;
+  history: unknown;
+  selection: EditorSelection;
+  scroll: ReturnType<EditorView["scrollSnapshot"]>;
+};
+
 type EditorProps = {
   content: string;
   disabled?: boolean;
   language: LanguageMode;
   onChange: (content: string) => void;
+  sourceSession?: { tabId: string; snapshots: Map<string, SourceEditorSnapshot> };
   columnSequenceScope?: string;
   onColumnSequenceTarget?: (target: ColumnSequenceTarget | null) => void;
   fenceFormatScope?: string | null;
@@ -590,6 +600,7 @@ export const textoraSyntaxHighlightStyle = HighlightStyle.define([
 export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   {
     content, disabled = false, language, onChange, onScroll, onCursorPosition,
+    sourceSession,
     columnSequenceScope, onColumnSequenceTarget,
     fenceFormatScope = null, onFenceFormatTarget,
     wordWrapEnabled = true, columnRulerVisible = true,
@@ -607,6 +618,9 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   const appliedFenceFormatScopeRef = useRef({ scope: fenceFormatScope });
   const fenceFormatTargetRef = useRef<FenceFormatMenuTarget | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const sourceTabId = sourceSession?.tabId;
+  const snapshots = sourceSession?.snapshots;
+  const appliedSourceTabRef = useRef(sourceTabId);
   const isSyncingContentRef = useRef(false);
   const lastPositionKeyRef = useRef<string | null>(null);
   const [rulerMetrics, setRulerMetrics] = useState<ColumnRulerMetrics | null>(
@@ -706,15 +720,18 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     },
   }));
 
-  useEffect(() => {
-    if (!hostRef.current) {
-      return;
-    }
-
-    const state = EditorState.create({
-      doc: content,
+  function createSourceState(
+    doc: string | Text,
+    selection?: EditorSelection,
+    snapshot?: SourceEditorSnapshot,
+  ): EditorState {
+    return EditorState.create({
+      doc,
+      selection,
       extensions: [
         basicSetup,
+        // Keep the opaque in-memory field, including effects that JSON history omits.
+        snapshot ? historyField.init(() => snapshot.history) : [],
         syntaxHighlighting(textoraSyntaxHighlightStyle),
         wideDisplayClusterCells,
         columnBlockSelectionExtensions,
@@ -786,8 +803,34 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         }),
       ],
     });
+  }
+
+  function storeSourceSnapshot(view: EditorView, tabId = appliedSourceTabRef.current) {
+    if (tabId === undefined) return;
+    snapshots?.set(tabId, {
+      doc: view.state.doc,
+      history: view.state.field(historyField),
+      selection: view.state.selection,
+      scroll: view.scrollSnapshot(),
+    });
+  }
+
+  function takeSourceSnapshot(): SourceEditorSnapshot | undefined {
+    if (sourceTabId === undefined) return undefined;
+    const snapshot = snapshots?.get(sourceTabId);
+    snapshots?.delete(sourceTabId);
+    return snapshot?.doc.toString() === content ? snapshot : undefined;
+  }
+
+  useEffect(() => {
+    if (!hostRef.current) return;
+    const snapshot = takeSourceSnapshot();
+    const state = createSourceState(snapshot?.doc ?? content, snapshot?.selection, snapshot);
     const view = new EditorView({ state, parent: hostRef.current });
     viewRef.current = view;
+    if (snapshot) {
+      view.dispatch({ effects: snapshot.scroll, annotations: Transaction.addToHistory.of(false) });
+    }
     // 挂载即报告初始位置，供状态栏直接显示当前选择。
     reportCursorPosition(view.state);
     reportColumnSequenceTarget(view.state);
@@ -808,6 +851,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     view.scrollDOM.addEventListener("scroll", handleScroll, { passive: true });
 
     return () => {
+      storeSourceSnapshot(view);
       view.scrollDOM.removeEventListener("scroll", handleScroll);
       viewRef.current = null;
       reportColumnSequenceTarget(null);
@@ -844,11 +888,48 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
 
     const scopeChanged = appliedSequenceScopeRef.current !== columnSequenceScope;
     appliedSequenceScopeRef.current = columnSequenceScope;
-    // 活动文档变化时清除从上一标签继承的多选区，即使两个文档的源码相同。
+    const contentChanged = view.state.doc.toString() !== content;
+    if (appliedSourceTabRef.current !== sourceTabId) {
+      storeSourceSnapshot(view);
+      appliedSourceTabRef.current = sourceTabId;
+      const snapshot = takeSourceSnapshot();
+      view.setState(createSourceState(snapshot?.doc ?? content, snapshot?.selection, snapshot));
+      if (snapshot) {
+        view.dispatch({ effects: snapshot.scroll, annotations: Transaction.addToHistory.of(false) });
+      } else {
+        view.scrollDOM.scrollTop = 0;
+        view.scrollDOM.scrollLeft = 0;
+      }
+      if (contentChanged) view.focus();
+      reportColumnSequenceTarget(view.state);
+      reportFenceFormatTarget(view.state);
+      reportCursorPosition(view.state);
+      return;
+    }
+
+    if (contentChanged && sourceTabId !== undefined) {
+      // An adopted snapshot replaces the editing baseline. Keep positions where
+      // possible, but never restore history that can reconstruct the replaced text.
+      const commonLength = Math.min(view.state.doc.length, content.length);
+      const lengthChange = view.state.changes({
+        from: commonLength, to: view.state.doc.length, insert: content.slice(commonLength),
+      });
+      const scroll = view.scrollSnapshot().map(lengthChange);
+      view.setState(createSourceState(content, view.state.selection.map(lengthChange)));
+      if (scroll) {
+        view.dispatch({ effects: scroll, annotations: Transaction.addToHistory.of(false) });
+      }
+      view.focus();
+      reportColumnSequenceTarget(view.state);
+      reportFenceFormatTarget(view.state);
+      reportCursorPosition(view.state);
+      return;
+    }
+
+    // Operations tied to a backend document ID invalidate a carried selection.
     const selection = scopeChanged && view.state.selection.ranges.length > 1
       ? EditorSelection.create([view.state.selection.main])
       : undefined;
-    const contentChanged = view.state.doc.toString() !== content;
     if (!contentChanged && selection === undefined) {
       if (fenceScopeChanged) reportFenceFormatTarget(view.state);
       return;
@@ -859,13 +940,14 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       view.dispatch({
         changes: contentChanged ? { from: 0, to: view.state.doc.length, insert: content } : undefined,
         selection: selection !== undefined && contentChanged ? EditorSelection.cursor(0) : selection,
+        annotations: Transaction.addToHistory.of(false),
       });
       if (contentChanged) view.focus();
     } finally {
       isSyncingContentRef.current = false;
     }
     if (fenceScopeChanged) reportFenceFormatTarget(view.state);
-  }, [content, columnSequenceScope, fenceFormatScope]);
+  }, [content, columnSequenceScope, fenceFormatScope, sourceTabId, snapshots]);
 
   // 语言扩展随活动标签的 LanguageMode 重配置；普通文本/加载失败时不挂任何语言扩展。
   // Markdown 额外挂 opening fence 语言候选 completion 与 Tab 确认键。
@@ -922,7 +1004,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       observer?.disconnect();
       setRulerMetrics(null);
     };
-  }, [showColumnRuler]);
+  }, [showColumnRuler, sourceTabId]);
 
   return (
     <div

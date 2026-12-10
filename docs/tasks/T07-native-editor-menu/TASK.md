@@ -1,6 +1,6 @@
 # TASK: T07 — 窗口命令迁入 macOS 原生菜单
 
-- **层级 / 状态**：父 TASK · `in_progress` · r1 · 2026-12-01。用户已确认迁移方案，包括 PDF 和 Word 导出。进度见[当前任务](../current.md)。
+- **层级 / 状态**：父 TASK · `complete` · r1 · 2026-12-10。用户已确认迁移方案，包括 PDF 和 Word 导出。验收见 [RESULT](RESULT.md)。
 - **已确认规格**：[SPEC r1](../../features/macos-native-editor-menu.md)，SHA-256 `baec3d24df81026202a91a15cd9c25d037f854699148dba408cfb4f8d7be81bc`。
 - **规模 / 风险**：Large / high。多个用户流程共用原生菜单桥接，涉及保存和切换活动标签。按独立入口验收，改变文件或编辑内容的子任务重点复核目标和旧事件拒绝。
 - **基线**：`9f0402a3a7791e28fda1dfbe4ebc8a664a94d4f1`，规划前工作区干净。已有 T03 导出、T06 原生菜单偏好和各文件处理能力；无其他进行中任务。
@@ -23,6 +23,7 @@
 | [T07-06](T07-06-column-sequence/TASK.md) | `Edit > Fill Column Sequence` 从当前选择填充序列 | 05 · complete · [RESULT](T07-06-column-sequence/RESULT.md) |
 | [T07-07](T07-07-format-code-block/TASK.md) | `Edit > Format Code Block` 格式化当前 fenced code block | 04、06 · complete · [RESULT](T07-07-format-code-block/RESULT.md) |
 | [T07-08](T07-08-markdown-export/TASK.md) | `File > Export` 提供当前 Markdown 的 PDF 和 Word 导出入口 | 04 · complete · [RESULT](T07-08-markdown-export/RESULT.md) |
-| T07-09 | 移除残余工具栏布局并做组合验收 | 01～08 已确认 · draft |
+| [T07-09](T07-09-integration/TASK.md) | 移除残余工具栏布局并做组合验收 | 01～08 已确认 · complete · [RESULT](T07-09-integration/RESULT.md) |
+| [T07-10](T07-10-tab-undo-isolation/TASK.md) | 隔离源码编辑器的跨标签撤销与重做历史 | 09 已确认 · complete · [RESULT](T07-10-tab-undo-isolation/RESULT.md) |
 
-01～08 已完成。T07-09 待细化。父模块验收覆盖 SPEC AC-1～AC-5、前后端全量检查及 macOS release 实机。关闭保护、全屏、窗口拖动和既有原生 `View` 偏好纳入组合回归。
+01～10 已确认。T07-10 修复跨标签撤销并通过受影响场景的实机复验，父模块结项。见[组合验收记录](RESULT.md)。
